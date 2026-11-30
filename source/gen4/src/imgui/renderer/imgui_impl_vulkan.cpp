@@ -10,6 +10,7 @@
 
 #include "imgui_impl_vulkan.h"
 #include "imgui_memory.h"
+#include "video_core/renderer_vulkan/vk_shader_util.h"
 
 #ifndef IM_MAX
 #define IM_MAX(A, B) (((A) >= (B)) ? (A) : (B))
@@ -979,6 +980,7 @@ static void DestroyWindowRenderBuffers(vk::Device device, WindowRenderBuffers& b
 static void CreateShaderModules(vk::Device device, const vk::AllocationCallbacks* allocator) {
     // Create the shader modules
     VkData* bd = GetBackendData();
+    ::Vulkan::DriverCompileGuard guard; // Some driver compilers are not thread-safe
     if (bd->shader_module_vert == VK_NULL_HANDLE) {
         vk::ShaderModuleCreateInfo vert_info{
             .codeSize = sizeof(glsl_shader_vert_spv),
@@ -1123,8 +1125,9 @@ static void CreatePipeline(vk::Device device, const vk::AllocationCallbacks* all
         .subpass = subpass,
     };
 
-    *pipeline =
-        CheckVkResult(device.createGraphicsPipelines(pipeline_cache, {info}, allocator)).front();
+    *pipeline = CheckVkResult(::Vulkan::GuardedCompile([&] {
+                    return device.createGraphicsPipelines(pipeline_cache, {info}, allocator);
+                })).front();
 }
 
 bool CreateDeviceObjects() {

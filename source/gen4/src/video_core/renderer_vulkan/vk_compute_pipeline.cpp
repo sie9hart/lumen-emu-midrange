@@ -7,6 +7,7 @@
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_shader_util.h"
 
 namespace Vulkan {
 
@@ -109,7 +110,10 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         .layout = *pipeline_layout,
     };
     auto [pipeline_result, pipe] =
-        instance.GetDevice().createComputePipelineUnique(pipeline_cache, compute_pipeline_ci);
+        GuardedCompile([&] {
+            return instance.GetDevice().createComputePipelineUnique(pipeline_cache,
+                                                                    compute_pipeline_ci);
+        });
     ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create compute pipeline: {}",
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);

@@ -442,7 +442,8 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
         {
             auto cache_lock = pipeline_cache.Lock();
             it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
-                                                         *pipeline_cache, compute_key, *infos[0],
+                                                         pipeline_cache.Compute(), compute_key,
+                                                         *infos[0],
                                                          modules[0], sdata, false);
         }
         RegisterPipelineData(compute_key, sdata);

@@ -176,8 +176,9 @@ void PostProcessingPass::Create(const Instance& instance, MasterSemaphore* maste
         .layout = *pipeline_layout,
     };
 
-    pipeline = Check<"create post process pipeline">(device.createGraphicsPipelineUnique(
-        /*pipeline_cache*/ {}, pipeline_info));
+    pipeline = Check<"create post process pipeline">(GuardedCompile([&] {
+        return device.createGraphicsPipelineUnique(/*pipeline_cache*/ {}, pipeline_info);
+    }));
 
     // Once pipeline is compiled, we don't need the shader module anymore
     device.destroyShaderModule(vs_module);

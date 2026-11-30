@@ -147,6 +147,16 @@ struct Image {
 
     void SetBackingSamples(u32 num_samples, bool copy_backing = true);
 
+    /// Switches to a backing created in `format`, a sibling of the current backing's format
+    /// with the same texel size (an sRGB/UNORM twin), and copies the contents over.
+    void SetBackingFormat(vk::Format format);
+
+    /// PowerVR loads and blends a colour attachment through the image's format but stores
+    /// through the view's, so a view whose format differs from the image (sRGB/UNORM through
+    /// mutable format) decays the contents at every pass. Gives the image a backing in the
+    /// view's format first. On PowerVR only; LUMEN_RT_FORMAT_SWAP=0/1 overrides.
+    void MatchBackingToAttachmentView(vk::Format view_format);
+
 public:
     const Vulkan::Instance* instance;
     Vulkan::Scheduler* scheduler;

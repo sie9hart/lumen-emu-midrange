@@ -114,7 +114,8 @@ void FsrPass::Create(const Instance& instance, MasterSemaphore* master_semaphore
         .layout = pipeline_layout.get(),
     };
     easu_pipeline =
-        Check<"fsp easu compute pipelines">(device.createComputePipelineUnique({}, easu_pinfo));
+        Check<"fsp easu compute pipelines">(GuardedCompile(
+            [&] { return device.createComputePipelineUnique({}, easu_pinfo); }));
     SetObjectName(device, easu_pipeline.get(), "fsr easu pipeline");
 
     const vk::ComputePipelineCreateInfo rcas_pinfo{
@@ -126,7 +127,8 @@ void FsrPass::Create(const Instance& instance, MasterSemaphore* master_semaphore
         .layout = pipeline_layout.get(),
     };
     rcas_pipeline =
-        Check<"fsp rcas compute pipelines">(device.createComputePipelineUnique({}, rcas_pinfo));
+        Check<"fsp rcas compute pipelines">(GuardedCompile(
+            [&] { return device.createComputePipelineUnique({}, rcas_pinfo); }));
     SetObjectName(device, rcas_pipeline.get(), "fsr rcas pipeline");
 
     device.destroyShaderModule(cs_easu_module);

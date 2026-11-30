@@ -192,7 +192,8 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
     {
         auto cache_lock = pipeline_cache.Lock();
         it.value() =
-            std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile, *pipeline_cache,
+            std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
+                                              pipeline_cache.Compute(),
                                               compute_key, *infos[0], modules[0], sdata, true);
     }
     pipeline_cache.MarkDirty();

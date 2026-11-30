@@ -1,10 +1,14 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <ranges>
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/vk_device_profile.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/blit_helper.h"
@@ -19,6 +23,22 @@ namespace VideoCore {
 using namespace Vulkan;
 
 Common::IncrementalIdProvider<u64> Image::global_image_uid{};
+
+/// Attachment backings follow their view's format (see Image::MatchBackingToAttachmentView).
+static bool AttachmentFormatSwapEnabled() {
+    // LUMEN_RT_FORMAT_SWAP=0/1 overrides the PowerVR default on any device.
+    static const int forced = [] {
+        const char* env = std::getenv("LUMEN_RT_FORMAT_SWAP");
+        return env && *env ? (env[0] == '1' ? 1 : 0) : -1;
+    }();
+    return forced >= 0 ? forced == 1 : Vulkan::GetDeviceTier().powervr;
+}
+
+/// Same texel size and component count: the bytes of one are valid texels of the other.
+static bool IsFormatSibling(vk::Format a, vk::Format b) {
+    return a != vk::Format::eUndefined && b != vk::Format::eUndefined &&
+           vk::blockSize(a) == vk::blockSize(b) && vk::componentCount(a) == vk::componentCount(b);
+}
 
 static vk::ImageUsageFlags ImageUsageFlags(const Vulkan::Instance* instance,
                                            const ImageInfo& info) {
@@ -720,6 +740,15 @@ void Image::CopyMip(Image& src_image, u32 mip, u32 slice) {
 void Image::Resolve(Image& src_image, const VideoCore::SubresourceRange& mrt0_range,
                     const VideoCore::SubresourceRange& mrt1_range) {
     SetBackingSamples(1, false);
+    if (AttachmentFormatSwapEnabled() && src_image.backing->num_samples > 1 &&
+        !info.props.is_depth) {
+        // vkCmdResolveImage needs equal formats; either side may have a swapped backing.
+        const auto src_format = src_image.backing->image.image_ci.format;
+        if (src_format != backing->image.image_ci.format &&
+            IsFormatSibling(src_format, backing->image.image_ci.format)) {
+            SetBackingFormat(src_format);
+        }
+    }
     scheduler->EndRendering();
 
     src_image.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
@@ -796,7 +825,11 @@ void Image::SetBackingSamples(u32 num_samples, bool copy_backing) {
     }
     ASSERT_MSG(!info.props.is_depth, "Swapping samples is only valid for color images");
     BackingImage* new_backing;
-    auto it = std::ranges::find(backing_images, num_samples, &BackingImage::num_samples);
+    // Backings are keyed by sample count and format (see SetBackingFormat).
+    const vk::Format format = backing->image.image_ci.format;
+    auto it = std::ranges::find_if(backing_images, [&](const BackingImage& candidate) {
+        return candidate.num_samples == num_samples && candidate.image.image_ci.format == format;
+    });
     if (it == backing_images.end()) {
         auto new_image_ci = backing->image.image_ci;
         new_image_ci.samples = LiverpoolToVK::NumSamples(num_samples, supported_samples);
@@ -865,6 +898,113 @@ void Image::SetBackingSamples(u32 num_samples, bool copy_backing) {
     }
 
     backing = new_backing;
+}
+
+void Image::SetBackingFormat(vk::Format format) {
+    if (!backing || backing->image.image_ci.format == format) {
+        return;
+    }
+    ASSERT_MSG(!info.props.is_depth, "Swapping formats is only valid for color images");
+    const u32 num_samples = backing->num_samples;
+    BackingImage* new_backing;
+    auto it = std::ranges::find_if(backing_images, [&](const BackingImage& candidate) {
+        return candidate.num_samples == num_samples && candidate.image.image_ci.format == format;
+    });
+    if (it == backing_images.end()) {
+        auto new_image_ci = backing->image.image_ci;
+        new_image_ci.format = format;
+
+        new_backing = &backing_images.emplace_back();
+        new_backing->num_samples = num_samples;
+        new_backing->image = UniqueImage{instance->GetDevice(), instance->GetAllocator()};
+        new_backing->image.Create(new_image_ci);
+
+        Vulkan::SetObjectName(instance->GetDevice(), new_backing->image.image,
+                              "Image {}x{}x{} {} {} {:#x}:{:#x} L:{} M:{} S:{} (as {})",
+                              info.size.width, info.size.height, info.size.depth,
+                              AmdGpu::NameOf(info.tile_mode), vk::to_string(info.pixel_format),
+                              info.guest_address, info.guest_size, info.resources.layers,
+                              info.resources.levels, num_samples, vk::to_string(format));
+        static std::atomic<u32> reported{0};
+        if (reported.fetch_add(1, std::memory_order_relaxed) < 16) {
+            LOG_WARNING(Render_Vulkan, "Attachment {:#x} ({}x{}) gets a {} backing for a view of "
+                                       "that format",
+                        info.guest_address, info.size.width, info.size.height,
+                        vk::to_string(format));
+        }
+    } else {
+        new_backing = std::addressof(*it);
+    }
+
+    // Both formats have the same texel size, so a plain image copy carries the contents over.
+    scheduler->EndRendering();
+    auto barriers = GetBarriers(vk::ImageLayout::eTransferSrcOptimal,
+                                vk::AccessFlagBits2::eTransferRead,
+                                vk::PipelineStageFlagBits2::eTransfer, std::nullopt);
+    const vk::ImageSubresourceRange whole{
+        .aspectMask = aspect_mask,
+        .baseMipLevel = 0,
+        .levelCount = info.resources.levels,
+        .baseArrayLayer = 0,
+        .layerCount = info.resources.layers,
+    };
+    barriers.push_back(vk::ImageMemoryBarrier2{
+        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+        .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .oldLayout = vk::ImageLayout::eUndefined,
+        .newLayout = vk::ImageLayout::eTransferDstOptimal,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = new_backing->image,
+        .subresourceRange = whole,
+    });
+    const auto cmdbuf = scheduler->CommandBuffer();
+    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+        .imageMemoryBarrierCount = static_cast<u32>(barriers.size()),
+        .pImageMemoryBarriers = barriers.data(),
+    });
+
+    boost::container::small_vector<vk::ImageCopy, 14> regions;
+    for (u32 level = 0; level < info.resources.levels; ++level) {
+        const vk::ImageSubresourceLayers layers{
+            .aspectMask = aspect_mask,
+            .mipLevel = level,
+            .baseArrayLayer = 0,
+            .layerCount = info.resources.layers,
+        };
+        regions.push_back(vk::ImageCopy{
+            .srcSubresource = layers,
+            .srcOffset = {0, 0, 0},
+            .dstSubresource = layers,
+            .dstOffset = {0, 0, 0},
+            .extent = {std::max(info.size.width >> level, 1u),
+                       std::max(info.size.height >> level, 1u),
+                       std::max(info.size.depth >> level, 1u)},
+        });
+    }
+    cmdbuf.copyImage(backing->image, vk::ImageLayout::eTransferSrcOptimal, new_backing->image,
+                     vk::ImageLayout::eTransferDstOptimal, regions);
+
+    new_backing->state.layout = vk::ImageLayout::eTransferDstOptimal;
+    new_backing->state.access_mask = vk::AccessFlagBits2::eTransferWrite;
+    new_backing->state.pl_stage = vk::PipelineStageFlagBits2::eTransfer;
+    new_backing->subresource_states.clear();
+    backing = new_backing;
+}
+
+void Image::MatchBackingToAttachmentView(vk::Format view_format) {
+    // A target also sampled in this draw keeps its backing: the bound texture views point at it.
+    if (!AttachmentFormatSwapEnabled() || !backing || info.props.is_depth || info.props.is_block ||
+        binding.is_bound) {
+        return;
+    }
+    const vk::Format wanted = instance->GetSupportedFormat(view_format, format_features);
+    const vk::Format current = backing->image.image_ci.format;
+    if (wanted != current && IsFormatSibling(wanted, current)) {
+        SetBackingFormat(wanted);
+    }
 }
 
 } // namespace VideoCore
