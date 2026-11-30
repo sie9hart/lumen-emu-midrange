@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -12,6 +13,7 @@
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/legacy_vertex_attributes.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/vk_device_profile.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_memory_budget.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
@@ -207,9 +209,18 @@ std::string Instance::GetDriverVersionName() {
 }
 
 void Instance::CreateDevice() {
-    const vk::StructureChain feature_chain =
-        physical_device
-            .getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features,
+    // Mid-range tier (vk_device_profile.h): below Vulkan 1.3 the renderer takes the promoted
+    // features from their extensions; below 1.2 the core 1.1/1.2 feature structs go too.
+    DeviceTier tier{};
+    const u32 device_api = VK_MAKE_API_VERSION(0, VK_API_VERSION_MAJOR(properties.apiVersion),
+                                               VK_API_VERSION_MINOR(properties.apiVersion), 0);
+    tier.api_version = std::min(device_api, TargetVulkanApiVersion);
+#if !defined(LUMEN_GEN4_NATIVE_METAL)
+    tier.below_13 = device_api < VK_API_VERSION_1_3;
+    tier.below_12 = device_api < VK_API_VERSION_1_2;
+#endif
+    auto feature_chain =
+        vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features,
                           vk::PhysicalDeviceVulkan12Features, vk::PhysicalDeviceVulkan13Features,
                           vk::PhysicalDeviceMaintenance7FeaturesKHR,
                           vk::PhysicalDeviceMaintenance8FeaturesKHR,
@@ -237,8 +248,65 @@ void Instance::CreateDevice() {
                           vk::PhysicalDeviceSynchronization2Features,
                           vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT,
                           vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT
+#else
+                          ,
+                          vk::PhysicalDeviceDynamicRenderingFeatures,
+                          vk::PhysicalDeviceSynchronization2Features,
+                          vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT,
+                          vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT,
+                          vk::PhysicalDevice16BitStorageFeatures,
+                          vk::PhysicalDeviceShaderDrawParametersFeatures,
+                          vk::PhysicalDeviceTimelineSemaphoreFeatures,
+                          vk::PhysicalDeviceBufferDeviceAddressFeatures,
+                          vk::PhysicalDevice8BitStorageFeatures,
+                          vk::PhysicalDeviceShaderFloat16Int8Features,
+                          vk::PhysicalDeviceScalarBlockLayoutFeatures,
+                          vk::PhysicalDeviceUniformBufferStandardLayoutFeatures,
+                          vk::PhysicalDeviceSeparateDepthStencilLayoutsFeatures,
+                          vk::PhysicalDeviceHostQueryResetFeatures,
+                          vk::PhysicalDeviceShaderAtomicInt64Features,
+                          vk::PhysicalDeviceShaderDemoteToHelperInvocationFeatures,
+                          vk::PhysicalDeviceSubgroupSizeControlFeatures,
+                          vk::PhysicalDeviceImageRobustnessFeatures,
+                          vk::PhysicalDeviceMaintenance4Features
 #endif
-                          >();
+                          >{};
+#if !defined(LUMEN_GEN4_NATIVE_METAL)
+    // Mid-range tier: a struct the driver's version does not know is not chained; the 1.2/1.3
+    // features then come from the per-extension structs linked in their place.
+    if (tier.below_12) {
+        feature_chain.unlink<vk::PhysicalDeviceVulkan11Features>();
+        feature_chain.unlink<vk::PhysicalDeviceVulkan12Features>();
+    } else {
+        feature_chain.unlink<vk::PhysicalDevice16BitStorageFeatures>();
+        feature_chain.unlink<vk::PhysicalDeviceShaderDrawParametersFeatures>();
+        feature_chain.unlink<vk::PhysicalDeviceTimelineSemaphoreFeatures>();
+        feature_chain.unlink<vk::PhysicalDeviceBufferDeviceAddressFeatures>();
+        feature_chain.unlink<vk::PhysicalDevice8BitStorageFeatures>();
+        feature_chain.unlink<vk::PhysicalDeviceShaderFloat16Int8Features>();
+        feature_chain.unlink<vk::PhysicalDeviceScalarBlockLayoutFeatures>();
+        feature_chain.unlink<vk::PhysicalDeviceUniformBufferStandardLayoutFeatures>();
+        feature_chain.unlink<vk::PhysicalDeviceSeparateDepthStencilLayoutsFeatures>();
+        feature_chain.unlink<vk::PhysicalDeviceHostQueryResetFeatures>();
+        feature_chain.unlink<vk::PhysicalDeviceShaderAtomicInt64Features>();
+    }
+    if (tier.below_13) {
+        feature_chain.unlink<vk::PhysicalDeviceVulkan13Features>();
+    } else {
+        feature_chain.unlink<vk::PhysicalDeviceDynamicRenderingFeatures>();
+        feature_chain.unlink<vk::PhysicalDeviceSynchronization2Features>();
+        feature_chain.unlink<vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>();
+        feature_chain.unlink<vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT>();
+        feature_chain.unlink<vk::PhysicalDeviceShaderDemoteToHelperInvocationFeatures>();
+        feature_chain.unlink<vk::PhysicalDeviceSubgroupSizeControlFeatures>();
+        feature_chain.unlink<vk::PhysicalDeviceImageRobustnessFeatures>();
+        feature_chain.unlink<vk::PhysicalDeviceMaintenance4Features>();
+    }
+#endif
+    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceFeatures2(
+        static_cast<VkPhysicalDevice>(physical_device),
+        reinterpret_cast<VkPhysicalDeviceFeatures2*>(
+            &feature_chain.get<vk::PhysicalDeviceFeatures2>()));
     features = feature_chain.get().features;
     LOG_INFO(Render_Vulkan, "GPU_ClipCull: clip={} cull={} combined={} featClip={} featCull={}",
              properties.limits.maxClipDistances, properties.limits.maxCullDistances,
@@ -246,13 +314,44 @@ void Instance::CreateDevice() {
              static_cast<bool>(features.shaderClipDistance),
              static_cast<bool>(features.shaderCullDistance));
 
-    const vk::StructureChain properties_chain = physical_device.getProperties2<
+    auto properties_chain = vk::StructureChain<
         vk::PhysicalDeviceProperties2, vk::PhysicalDeviceVulkan11Properties,
         vk::PhysicalDeviceVulkan12Properties, vk::PhysicalDeviceVulkan13Properties,
-        vk::PhysicalDevicePushDescriptorPropertiesKHR, vk::PhysicalDeviceMaintenance7PropertiesKHR>();
+        vk::PhysicalDevicePushDescriptorPropertiesKHR, vk::PhysicalDeviceMaintenance7PropertiesKHR,
+        vk::PhysicalDeviceSubgroupProperties, vk::PhysicalDeviceSubgroupSizeControlProperties>{};
+    if (tier.below_12) {
+        properties_chain.unlink<vk::PhysicalDeviceVulkan11Properties>();
+        properties_chain.unlink<vk::PhysicalDeviceVulkan12Properties>();
+    } else {
+        properties_chain.unlink<vk::PhysicalDeviceSubgroupProperties>();
+    }
+    if (tier.below_13) {
+        properties_chain.unlink<vk::PhysicalDeviceVulkan13Properties>();
+    } else {
+        properties_chain.unlink<vk::PhysicalDeviceSubgroupSizeControlProperties>();
+    }
+    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceProperties2(
+        static_cast<VkPhysicalDevice>(physical_device),
+        reinterpret_cast<VkPhysicalDeviceProperties2*>(
+            &properties_chain.get<vk::PhysicalDeviceProperties2>()));
     vk11_props = properties_chain.get<vk::PhysicalDeviceVulkan11Properties>();
     vk12_props = properties_chain.get<vk::PhysicalDeviceVulkan12Properties>();
     vk13_props = properties_chain.get<vk::PhysicalDeviceVulkan13Properties>();
+    if (tier.below_12) {
+        const auto& subgroup = properties_chain.get<vk::PhysicalDeviceSubgroupProperties>();
+        vk11_props.subgroupSize = subgroup.subgroupSize;
+        vk11_props.subgroupSupportedStages = subgroup.supportedStages;
+        vk11_props.subgroupSupportedOperations = subgroup.supportedOperations;
+        vk11_props.subgroupQuadOperationsInAllStages = subgroup.quadOperationsInAllStages;
+    }
+    if (tier.below_13) {
+        const auto& size_control =
+            properties_chain.get<vk::PhysicalDeviceSubgroupSizeControlProperties>();
+        vk13_props.minSubgroupSize = size_control.minSubgroupSize;
+        vk13_props.maxSubgroupSize = size_control.maxSubgroupSize;
+        vk13_props.maxComputeWorkgroupSubgroups = size_control.maxComputeWorkgroupSubgroups;
+        vk13_props.requiredSubgroupSizeStages = size_control.requiredSubgroupSizeStages;
+    }
     push_descriptor_props = properties_chain.get<vk::PhysicalDevicePushDescriptorPropertiesKHR>();
     LOG_INFO(Render_Vulkan, "Physical device subgroup size {}", vk11_props.subgroupSize);
 
@@ -444,17 +543,115 @@ void Instance::CreateDevice() {
         .pQueuePriorities = queue_priorities.data(),
     };
 
-    const auto vk11_features = feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
+    auto vk11_features = feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
+    // Mid-range tier: which promoted-feature extensions were enabled (all false at 1.3+).
+    [[maybe_unused]] bool ext_timeline{}, ext_bda{}, ext_8bit{}, ext_f16i8{}, ext_scalar{},
+        ext_ubo_std{}, ext_sep_ds{}, ext_query_reset{}, ext_atomic64{}, ext_dynamic_rendering{},
+        ext_sync2{}, ext_demote{}, ext_subgroup_size{}, ext_image_robustness{},
+        ext_maintenance4{};
     vk12_features = feature_chain.get<vk::PhysicalDeviceVulkan12Features>();
     vk13_features = feature_chain.get<vk::PhysicalDeviceVulkan13Features>();
 #if defined(LUMEN_GEN4_NATIVE_METAL)
     vk13_features.dynamicRendering = feature_chain.get<vk::PhysicalDeviceDynamicRenderingFeatures>().dynamicRendering;
     vk13_features.synchronization2 = feature_chain.get<vk::PhysicalDeviceSynchronization2Features>().synchronization2;
 #endif
+#if !defined(LUMEN_GEN4_NATIVE_METAL)
+    // Mid-range tier: each promoted feature counts only when its extension could be enabled.
+    if (tier.below_12) {
+        // 16-bit storage and draw parameters are core 1.1: read, no extension needed.
+        const auto& storage16 = feature_chain.get<vk::PhysicalDevice16BitStorageFeatures>();
+        vk11_features.storageBuffer16BitAccess = storage16.storageBuffer16BitAccess;
+        vk11_features.uniformAndStorageBuffer16BitAccess =
+            storage16.uniformAndStorageBuffer16BitAccess;
+        vk11_features.shaderDrawParameters =
+            feature_chain.get<vk::PhysicalDeviceShaderDrawParametersFeatures>().shaderDrawParameters;
+        // Render pass 2 carries separate depth/stencil layouts and the tier's render passes.
+        add_extension(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+        ext_timeline =
+            feature_chain.get<vk::PhysicalDeviceTimelineSemaphoreFeatures>().timelineSemaphore &&
+            add_extension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+        vk12_features.timelineSemaphore = ext_timeline;
+        ext_bda =
+            feature_chain.get<vk::PhysicalDeviceBufferDeviceAddressFeatures>().bufferDeviceAddress &&
+            add_extension(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+        vk12_features.bufferDeviceAddress = ext_bda;
+        const auto& storage8 = feature_chain.get<vk::PhysicalDevice8BitStorageFeatures>();
+        ext_8bit = add_extension(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
+        vk12_features.storageBuffer8BitAccess = ext_8bit && storage8.storageBuffer8BitAccess;
+        vk12_features.uniformAndStorageBuffer8BitAccess =
+            ext_8bit && storage8.uniformAndStorageBuffer8BitAccess;
+        const auto& f16i8 = feature_chain.get<vk::PhysicalDeviceShaderFloat16Int8Features>();
+        ext_f16i8 = add_extension(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+        vk12_features.shaderFloat16 = ext_f16i8 && f16i8.shaderFloat16;
+        vk12_features.shaderInt8 = ext_f16i8 && f16i8.shaderInt8;
+        ext_scalar =
+            feature_chain.get<vk::PhysicalDeviceScalarBlockLayoutFeatures>().scalarBlockLayout &&
+            add_extension(VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME);
+        vk12_features.scalarBlockLayout = ext_scalar;
+        ext_ubo_std = feature_chain.get<vk::PhysicalDeviceUniformBufferStandardLayoutFeatures>()
+                          .uniformBufferStandardLayout &&
+                      add_extension(VK_KHR_UNIFORM_BUFFER_STANDARD_LAYOUT_EXTENSION_NAME);
+        vk12_features.uniformBufferStandardLayout = ext_ubo_std;
+        ext_sep_ds = feature_chain.get<vk::PhysicalDeviceSeparateDepthStencilLayoutsFeatures>()
+                         .separateDepthStencilLayouts &&
+                     add_extension(VK_KHR_SEPARATE_DEPTH_STENCIL_LAYOUTS_EXTENSION_NAME);
+        vk12_features.separateDepthStencilLayouts = ext_sep_ds;
+        ext_query_reset =
+            feature_chain.get<vk::PhysicalDeviceHostQueryResetFeatures>().hostQueryReset &&
+            add_extension(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
+        vk12_features.hostQueryReset = ext_query_reset;
+        const auto& atomic64 = feature_chain.get<vk::PhysicalDeviceShaderAtomicInt64Features>();
+        ext_atomic64 = add_extension(VK_KHR_SHADER_ATOMIC_INT64_EXTENSION_NAME);
+        vk12_features.shaderBufferInt64Atomics = ext_atomic64 && atomic64.shaderBufferInt64Atomics;
+        vk12_features.shaderSharedInt64Atomics = ext_atomic64 && atomic64.shaderSharedInt64Atomics;
+        vk12_features.drawIndirectCount = add_extension(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
+        vk12_features.samplerMirrorClampToEdge =
+            add_extension(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
+        vk12_features.shaderOutputLayer =
+            add_extension(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME);
+    }
+    if (tier.below_13) {
+        ext_sync2 =
+            feature_chain.get<vk::PhysicalDeviceSynchronization2Features>().synchronization2 &&
+            add_extension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+        vk13_features.synchronization2 = ext_sync2;
+        ext_dynamic_rendering =
+            feature_chain.get<vk::PhysicalDeviceDynamicRenderingFeatures>().dynamicRendering &&
+            add_extension(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+        vk13_features.dynamicRendering = ext_dynamic_rendering;
+        ext_demote = feature_chain.get<vk::PhysicalDeviceShaderDemoteToHelperInvocationFeatures>()
+                         .shaderDemoteToHelperInvocation &&
+                     add_extension(VK_EXT_SHADER_DEMOTE_TO_HELPER_INVOCATION_EXTENSION_NAME);
+        vk13_features.shaderDemoteToHelperInvocation = ext_demote;
+        ext_subgroup_size =
+            feature_chain.get<vk::PhysicalDeviceSubgroupSizeControlFeatures>().subgroupSizeControl &&
+            add_extension(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+        vk13_features.subgroupSizeControl = ext_subgroup_size;
+        ext_image_robustness =
+            feature_chain.get<vk::PhysicalDeviceImageRobustnessFeatures>().robustImageAccess &&
+            add_extension(VK_EXT_IMAGE_ROBUSTNESS_EXTENSION_NAME);
+        vk13_features.robustImageAccess = ext_image_robustness;
+        ext_maintenance4 =
+            feature_chain.get<vk::PhysicalDeviceMaintenance4Features>().maintenance4 &&
+            add_extension(VK_KHR_MAINTENANCE_4_EXTENSION_NAME);
+        vk13_features.maintenance4 = ext_maintenance4;
+        tier.dynamic_rendering = ext_dynamic_rendering;
+        tier.extended_dynamic_state =
+            feature_chain.get<vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>()
+                .extendedDynamicState &&
+            add_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+        tier.extended_dynamic_state2 =
+            feature_chain.get<vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT>()
+                .extendedDynamicState2 &&
+            add_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
+    }
+#endif
+    SetDeviceTier(tier);
     std::vector<std::string_view> missing;
     if (!vk12_features.timelineSemaphore) missing.emplace_back("timelineSemaphore");
     if (!vk12_features.bufferDeviceAddress) missing.emplace_back("bufferDeviceAddress");
-    if (!vk13_features.dynamicRendering) missing.emplace_back("dynamicRendering");
+    // The mid-range tier draws through render passes when dynamic rendering is absent.
+    if (!vk13_features.dynamicRendering && !tier.below_13) missing.emplace_back("dynamicRendering");
     if (!vk13_features.synchronization2) missing.emplace_back("synchronization2");
     if (!missing.empty()) {
         throw StartupError(fmt::format(
@@ -605,6 +802,43 @@ void Instance::CreateDevice() {
         vk::PhysicalDeviceShaderClockFeaturesKHR{
             .shaderSubgroupClock = shader_clock_features.shaderSubgroupClock,
         },
+#if !defined(LUMEN_GEN4_NATIVE_METAL)
+        vk::PhysicalDevice16BitStorageFeatures{
+            .storageBuffer16BitAccess = vk11_features.storageBuffer16BitAccess,
+            .uniformAndStorageBuffer16BitAccess = vk11_features.uniformAndStorageBuffer16BitAccess,
+        },
+        vk::PhysicalDeviceShaderDrawParametersFeatures{
+            .shaderDrawParameters = vk11_features.shaderDrawParameters,
+        },
+        vk::PhysicalDeviceTimelineSemaphoreFeatures{.timelineSemaphore = ext_timeline},
+        vk::PhysicalDeviceBufferDeviceAddressFeatures{.bufferDeviceAddress = ext_bda},
+        vk::PhysicalDevice8BitStorageFeatures{
+            .storageBuffer8BitAccess = vk12_features.storageBuffer8BitAccess,
+            .uniformAndStorageBuffer8BitAccess = vk12_features.uniformAndStorageBuffer8BitAccess,
+        },
+        vk::PhysicalDeviceShaderFloat16Int8Features{
+            .shaderFloat16 = vk12_features.shaderFloat16,
+            .shaderInt8 = vk12_features.shaderInt8,
+        },
+        vk::PhysicalDeviceScalarBlockLayoutFeatures{.scalarBlockLayout = ext_scalar},
+        vk::PhysicalDeviceUniformBufferStandardLayoutFeatures{
+            .uniformBufferStandardLayout = ext_ubo_std,
+        },
+        vk::PhysicalDeviceSeparateDepthStencilLayoutsFeatures{
+            .separateDepthStencilLayouts = ext_sep_ds,
+        },
+        vk::PhysicalDeviceHostQueryResetFeatures{.hostQueryReset = ext_query_reset},
+        vk::PhysicalDeviceShaderAtomicInt64Features{
+            .shaderBufferInt64Atomics = vk12_features.shaderBufferInt64Atomics,
+            .shaderSharedInt64Atomics = vk12_features.shaderSharedInt64Atomics,
+        },
+        vk::PhysicalDeviceShaderDemoteToHelperInvocationFeatures{
+            .shaderDemoteToHelperInvocation = ext_demote,
+        },
+        vk::PhysicalDeviceSubgroupSizeControlFeatures{.subgroupSizeControl = ext_subgroup_size},
+        vk::PhysicalDeviceImageRobustnessFeatures{.robustImageAccess = ext_image_robustness},
+        vk::PhysicalDeviceMaintenance4Features{.maintenance4 = ext_maintenance4},
+#endif
     };
 
 #if defined(LUMEN_GEN4_NATIVE_METAL)
@@ -614,6 +848,39 @@ void Instance::CreateDevice() {
     device_chain.unlink<vk::PhysicalDeviceSynchronization2Features>();
     device_chain.unlink<vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>();
     device_chain.unlink<vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT>();
+    // Mid-range tier: the promoted features travel in their extension structs instead of the
+    // core 1.1/1.2/1.3 structs, and only for extensions that were enabled.
+    if (tier.below_12) {
+        device_chain.unlink<vk::PhysicalDeviceVulkan11Features>();
+        device_chain.unlink<vk::PhysicalDeviceVulkan12Features>();
+    } else {
+        device_chain.unlink<vk::PhysicalDevice16BitStorageFeatures>();
+        device_chain.unlink<vk::PhysicalDeviceShaderDrawParametersFeatures>();
+    }
+    if (tier.below_13) {
+        device_chain.unlink<vk::PhysicalDeviceVulkan13Features>();
+        if (ext_dynamic_rendering) device_chain.relink<vk::PhysicalDeviceDynamicRenderingFeatures>();
+        if (ext_sync2) device_chain.relink<vk::PhysicalDeviceSynchronization2Features>();
+        if (tier.extended_dynamic_state) {
+            device_chain.relink<vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>();
+        }
+        if (tier.extended_dynamic_state2) {
+            device_chain.relink<vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT>();
+        }
+    }
+    if (!ext_timeline) device_chain.unlink<vk::PhysicalDeviceTimelineSemaphoreFeatures>();
+    if (!ext_bda) device_chain.unlink<vk::PhysicalDeviceBufferDeviceAddressFeatures>();
+    if (!ext_8bit) device_chain.unlink<vk::PhysicalDevice8BitStorageFeatures>();
+    if (!ext_f16i8) device_chain.unlink<vk::PhysicalDeviceShaderFloat16Int8Features>();
+    if (!ext_scalar) device_chain.unlink<vk::PhysicalDeviceScalarBlockLayoutFeatures>();
+    if (!ext_ubo_std) device_chain.unlink<vk::PhysicalDeviceUniformBufferStandardLayoutFeatures>();
+    if (!ext_sep_ds) device_chain.unlink<vk::PhysicalDeviceSeparateDepthStencilLayoutsFeatures>();
+    if (!ext_query_reset) device_chain.unlink<vk::PhysicalDeviceHostQueryResetFeatures>();
+    if (!ext_atomic64) device_chain.unlink<vk::PhysicalDeviceShaderAtomicInt64Features>();
+    if (!ext_demote) device_chain.unlink<vk::PhysicalDeviceShaderDemoteToHelperInvocationFeatures>();
+    if (!ext_subgroup_size) device_chain.unlink<vk::PhysicalDeviceSubgroupSizeControlFeatures>();
+    if (!ext_image_robustness) device_chain.unlink<vk::PhysicalDeviceImageRobustnessFeatures>();
+    if (!ext_maintenance4) device_chain.unlink<vk::PhysicalDeviceMaintenance4Features>();
 #endif
     if (!custom_border_color) {
         device_chain.unlink<vk::PhysicalDeviceCustomBorderColorFeaturesEXT>();
@@ -679,6 +946,7 @@ void Instance::CreateDevice() {
     device = std::move(dev);
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
+    AliasCoreEntryPoints();
 
 
     // Audit the commands consumed by this renderer, including promoted extensions.
@@ -696,17 +964,24 @@ void Instance::CreateDevice() {
         VkDevice raw_device = static_cast<VkDevice>(*device);
 
         // Probe each function via GDPA so we can compare direct vs. Vulkan-Hpp slot.
-#define PROBE(fn)                                                            \
+#define PROBE_IF(fn, needed)                                                 \
         {                                                                    \
             #fn,                                                             \
             reinterpret_cast<const void*>(VULKAN_HPP_DEFAULT_DISPATCHER.fn),\
-            true                                                             \
+            needed                                                           \
         }
+#define PROBE(fn) PROBE_IF(fn, true)
+        // On the mid-range tier these slots stay empty when the driver lacks the extension;
+        // the renderer then takes the render-pass / baked-state paths instead.
+        const bool dynamic_rendering_needed =
+            !UsingMidRangeTier() || GetDeviceTier().dynamic_rendering;
+        const bool dynamic_state_needed =
+            !UsingMidRangeTier() || GetDeviceTier().extended_dynamic_state;
         const SlotCheck checks[] = {
-            PROBE(vkCmdBindVertexBuffers2),
+            PROBE_IF(vkCmdBindVertexBuffers2, dynamic_state_needed),
             PROBE(vkCmdPipelineBarrier2),
-            PROBE(vkCmdBeginRendering),
-            PROBE(vkCmdEndRendering),
+            PROBE_IF(vkCmdBeginRendering, dynamic_rendering_needed),
+            PROBE_IF(vkCmdEndRendering, dynamic_rendering_needed),
             PROBE(vkGetBufferDeviceAddress),
             PROBE(vkQueueSubmit),
             PROBE(vkCmdCopyImageToBuffer),
@@ -714,6 +989,7 @@ void Instance::CreateDevice() {
             PROBE(vkCmdCopyBuffer),
         };
 #undef PROBE
+#undef PROBE_IF
 
         bool any_null = false;
         LOG_INFO(Render_Vulkan,
@@ -788,7 +1064,9 @@ void Instance::CreateAllocator() {
         .preferredLargeHeapBlockSize = PreferredVmaLargeHeapBlockSize(IsIntegrated()),
         .pVulkanFunctions = &functions,
         .instance = *instance,
-        .vulkanApiVersion = TargetVulkanApiVersion,
+        // The device's own version on the mid-range tier, so VMA uses the KHR entry points.
+        .vulkanApiVersion =
+            UsingMidRangeTier() ? GetDeviceTier().api_version : TargetVulkanApiVersion,
     };
 
     const VkResult result = vmaCreateAllocator(&allocator_info, &allocator);

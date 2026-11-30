@@ -972,6 +972,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/vk_common.h
                src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
                src/video_core/renderer_vulkan/vk_compute_pipeline.h
+               src/video_core/renderer_vulkan/vk_device_profile.cpp
+               src/video_core/renderer_vulkan/vk_device_profile.h
                src/video_core/renderer_vulkan/vk_driver_pipeline_cache.cpp
                src/video_core/renderer_vulkan/vk_driver_pipeline_cache.h
                src/video_core/renderer_vulkan/vk_driver_pipeline_cache_storage.h

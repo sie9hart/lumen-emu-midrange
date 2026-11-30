@@ -21,6 +21,7 @@
 #include "common/path_util.h"
 #include "core/emulator_settings.h"
 #include "sdl_window.h"
+#include "video_core/renderer_vulkan/vk_device_profile.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_startup_error.h"
 
@@ -43,11 +44,14 @@ extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInst
 namespace Vulkan {
 
 void RequireVulkanVersion(std::string_view source, u32 version) {
-    if (version < TargetVulkanApiVersion) {
+    // Mid-range tier: drivers down to Vulkan 1.1 are accepted; what the renderer takes from
+    // 1.2/1.3 comes from extensions or is emulated (vk_device_profile.h).
+    const u32 minimum = MinimumVulkanApiVersion();
+    if (version < minimum) {
         throw StartupError(fmt::format(
             "{} reports Vulkan {}.{}. The PS4 renderer requires Vulkan {}.{}.",
             source, VK_VERSION_MAJOR(version), VK_VERSION_MINOR(version),
-            VK_VERSION_MAJOR(TargetVulkanApiVersion), VK_VERSION_MINOR(TargetVulkanApiVersion)));
+            VK_VERSION_MAJOR(minimum), VK_VERSION_MINOR(minimum)));
     }
 }
 
@@ -388,7 +392,8 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
     CheckVulkanStartupResult(available_version_result, "read the graphics driver version");
     if (loader_version) *loader_version = available_version;
 #ifdef __ANDROID__
-    if (loader_version && available_version < TargetVulkanApiVersion && LumenAndroidVulkanIsSystemDriver()) {
+    if (loader_version && available_version < MinimumVulkanApiVersion() &&
+        LumenAndroidVulkanIsSystemDriver()) {
         // The dashboard can still offer a compatible driver for the selected GPU.
         // Query its identity using only Vulkan 1.0, before rejecting this loader.
         auto [result, instance] = vk::createInstanceUnique(vk::InstanceCreateInfo{});
