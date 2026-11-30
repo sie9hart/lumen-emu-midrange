@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <memory>
 #include <span>
 #include <unordered_map>
 
@@ -18,6 +19,8 @@ class WindowSDL;
 VK_DEFINE_HANDLE(VmaAllocator)
 
 namespace Vulkan {
+
+class RenderPassCache;
 
 class Instance {
 public:
@@ -51,6 +54,12 @@ public:
     /// Returns the VMA allocator handle
     VmaAllocator GetAllocator() const {
         return allocator;
+    }
+
+    /// Mid-range tier: the render pass and framebuffer cache that replaces dynamic rendering.
+    /// Null when the device has dynamic rendering (every Vulkan 1.3 device).
+    RenderPassCache* RenderPasses() const {
+        return render_pass_cache.get();
     }
 
     /// Returns a list of the available physical devices
@@ -525,6 +534,8 @@ private:
     vk::UniqueInstance instance;
     vk::PhysicalDevice physical_device;
     vk::UniqueDevice device;
+    // Declared after the device so it is destroyed first.
+    std::unique_ptr<RenderPassCache> render_pass_cache;
     vk::PhysicalDeviceProperties properties;
     vk::PhysicalDeviceMemoryProperties memory_properties;
     vk::PhysicalDeviceVulkan11Properties vk11_props;

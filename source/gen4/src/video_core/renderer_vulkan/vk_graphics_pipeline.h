@@ -11,6 +11,7 @@
 #include "video_core/amdgpu/regs_depth.h"
 #include "video_core/amdgpu/regs_primitive.h"
 #include "video_core/renderer_vulkan/vk_pipeline_common.h"
+#include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 
 namespace VideoCore {
 class BufferCache;
@@ -90,7 +91,7 @@ public:
                      std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
                      std::optional<const Shader::Gcn::FetchShaderData> fetch_shader,
                      std::span<const vk::ShaderModule> modules, SerializationSupport& sdata,
-                     bool preloading);
+                     bool preloading, const RenderPassFormats* render_pass_override = nullptr);
     ~GraphicsPipeline();
 
     const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader() const noexcept {
@@ -99,6 +100,13 @@ public:
 
     const GraphicsPipelineKey& GetGraphicsKey() const {
         return key;
+    }
+
+    /// Mid-range tier: the canonical attachment formats of the render pass the pipeline was
+    /// created against (RenderPassCache::Canonical). A pass the scheduler opens must be
+    /// compatible with them; unused (all zero) on devices with dynamic rendering.
+    const RenderPassFormats& GetRenderPassFormats() const noexcept {
+        return render_pass_formats;
     }
 
     /// Gets the attributes and bindings for vertex inputs.
@@ -115,6 +123,7 @@ private:
     GraphicsPipelineKey key;
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
     u32 vertex_input_mask{};
+    RenderPassFormats render_pass_formats{};
 };
 
 } // namespace Vulkan

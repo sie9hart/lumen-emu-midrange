@@ -1105,8 +1105,11 @@ static void CreatePipeline(vk::Device device, const vk::AllocationCallbacks* all
         .colorAttachmentCount = 1,
         .pColorAttachmentFormats = &v.surface_format,
     };
+    if (!render_pass && v.get_render_pass) {
+        render_pass = v.get_render_pass(v.surface_format);
+    }
     vk::GraphicsPipelineCreateInfo info{
-        .pNext = &rendering_info,
+        .pNext = render_pass ? nullptr : &rendering_info,
         .flags = bd->pipeline_create_flags,
         .stageCount = 2,
         .pStages = stage,

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <unordered_map>
 #include <variant>
 #include <tsl/robin_map.h>
 #include "common/assert.h"
@@ -96,6 +97,13 @@ public:
 
     const GraphicsPipeline* GetGraphicsPipeline(bool automatic_direct_draw = false);
 
+    /// Mid-range tier: `base` (the pipeline the last GetGraphicsPipeline call returned) created
+    /// against a render pass compatible with `formats`, the attachments the draw actually binds.
+    /// Variants are compiled on first use and cached; they are never serialized. Returns null
+    /// when the variant cannot be created.
+    const GraphicsPipeline* GetRenderPassVariant(const GraphicsPipeline& base,
+                                                 const RenderPassFormats& formats);
+
     const ComputePipeline* GetComputePipeline();
 
     void SetGuestSourceReader(Shader::Info::GuestSourceReader reader) {
@@ -176,6 +184,13 @@ private:
                     VideoCore::ShaderProgramKeyHash> program_cache;
     tsl::robin_map<ComputePipelineKey, std::unique_ptr<ComputePipeline>> compute_pipelines;
     tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>> graphics_pipelines;
+    /// Mid-range tier: pipelines re-created for the attachment formats a draw actually binds.
+    struct RenderPassVariant {
+        GraphicsPipelineKey key;
+        RenderPassFormats formats;
+        std::unique_ptr<GraphicsPipeline> pipeline;
+    };
+    std::unordered_multimap<u64, RenderPassVariant> render_pass_variants;
     std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
     std::array<const Shader::Info*, MaxShaderStages> infos{};
     std::array<vk::ShaderModule, MaxShaderStages> modules{};
