@@ -10,6 +10,7 @@
 #include "common/assert.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/vk_baked_state.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -27,6 +28,35 @@ static constexpr std::array LogicalStageToStageBit = {
     vk::ShaderStageFlagBits::eGeometry,
     vk::ShaderStageFlagBits::eCompute,
 };
+
+/// Mid-range tier: the depth/stencil state baked into the key when the driver cannot set it
+/// dynamically. Depth bounds, stencil masks and references stay dynamic (core Vulkan 1.0).
+static vk::PipelineDepthStencilStateCreateInfo BakedDepthStencilState(
+    const GraphicsPipelineKey::BakedState& baked) {
+    return {
+        .depthTestEnable = baked.depth_test_enable,
+        .depthWriteEnable = baked.depth_write_enable,
+        .depthCompareOp = static_cast<vk::CompareOp>(baked.depth_compare_op),
+        .depthBoundsTestEnable = baked.depth_bounds_test_enable,
+        .stencilTestEnable = baked.stencil_test_enable,
+        .front =
+            {
+                .failOp = static_cast<vk::StencilOp>(baked.front_fail_op),
+                .passOp = static_cast<vk::StencilOp>(baked.front_pass_op),
+                .depthFailOp = static_cast<vk::StencilOp>(baked.front_depth_fail_op),
+                .compareOp = static_cast<vk::CompareOp>(baked.front_compare_op),
+            },
+        .back =
+            {
+                .failOp = static_cast<vk::StencilOp>(baked.back_fail_op),
+                .passOp = static_cast<vk::StencilOp>(baked.back_pass_op),
+                .depthFailOp = static_cast<vk::StencilOp>(baked.back_depth_fail_op),
+                .compareOp = static_cast<vk::CompareOp>(baked.back_compare_op),
+            },
+        .minDepthBounds = 0.0f,
+        .maxDepthBounds = 1.0f,
+    };
+}
 
 GraphicsPipeline::GraphicsPipeline(
     const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
@@ -72,6 +102,16 @@ GraphicsPipeline::GraphicsPipeline(
         }
     }
 
+    // Mid-range tier: without extended dynamic state the strides are static, taken from the key
+    // so that every stride gets its own pipeline.
+    const bool bake_eds1 = BakesExtendedDynamicState();
+    const bool bake_eds2 = BakesExtendedDynamicState2();
+    if (bake_eds1) {
+        for (auto& binding : sdata.vertex_bindings) {
+            binding.stride = key.baked.vertex_strides[binding.binding];
+        }
+    }
+
     const vk::PipelineVertexInputDivisorStateCreateInfo divisor_state = {
         .vertexBindingDivisorCount = static_cast<u32>(sdata.divisors.size()),
         .pVertexBindingDivisors = sdata.divisors.data(),
@@ -100,6 +140,7 @@ GraphicsPipeline::GraphicsPipeline(
                                              : LiverpoolToVK::PrimitiveType(key.prim_type);
     const vk::PipelineInputAssemblyStateCreateInfo input_assembly = {
         .topology = topology,
+        .primitiveRestartEnable = bake_eds2 && key.baked.primitive_restart_enable,
     };
 
     const bool is_rect_list = key.prim_type == AmdGpu::PrimitiveType::RectList;
@@ -112,8 +153,13 @@ GraphicsPipeline::GraphicsPipeline(
         vk::PipelineRasterizationStateCreateInfo{
             .depthClampEnable = key.depth_clamp_enable &&
                                 (!key.depth_clip_enable || instance.IsDepthClipEnableSupported()),
-            .rasterizerDiscardEnable = false,
+            .rasterizerDiscardEnable = bake_eds2 && key.baked.rasterizer_discard_enable,
             .polygonMode = LiverpoolToVK::PolygonMode(key.polygon_mode),
+            .cullMode = bake_eds1 ? static_cast<vk::CullModeFlags>(key.baked.cull_mode)
+                                  : vk::CullModeFlags{},
+            .frontFace = bake_eds1 ? static_cast<vk::FrontFace>(key.baked.front_face)
+                                   : vk::FrontFace::eCounterClockwise,
+            .depthBiasEnable = bake_eds2 && key.baked.depth_bias_enable,
             .lineWidth = 1.0f,
         },
         vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT{
@@ -147,8 +193,11 @@ GraphicsPipeline::GraphicsPipeline(
         .negativeOneToOne = key.clip_space == AmdGpu::ClipSpace::MinusWToW,
     };
 
+    // Without extended dynamic state the viewport and scissor counts are static: one each.
     const vk::PipelineViewportStateCreateInfo viewport_info = {
         .pNext = instance.IsDepthClipControlSupported() ? &clip_control : nullptr,
+        .viewportCount = bake_eds1 ? 1U : 0U,
+        .scissorCount = bake_eds1 ? 1U : 0U,
     };
 
     boost::container::static_vector<vk::DynamicState, 32> dynamic_states = {
@@ -174,6 +223,37 @@ GraphicsPipeline::GraphicsPipeline(
         dynamic_states.push_back(vk::DynamicState::eVertexInputEXT);
     } else if (!sdata.vertex_bindings.empty()) {
         dynamic_states.push_back(vk::DynamicState::eVertexInputBindingStride);
+    }
+    if (bake_eds1 || bake_eds2) {
+        // Mid-range tier: what the driver cannot set dynamically comes from the key instead.
+        const auto is_baked = [bake_eds1, bake_eds2](vk::DynamicState state) {
+            switch (state) {
+            case vk::DynamicState::eDepthTestEnable:
+            case vk::DynamicState::eDepthWriteEnable:
+            case vk::DynamicState::eDepthCompareOp:
+            case vk::DynamicState::eDepthBoundsTestEnable:
+            case vk::DynamicState::eStencilTestEnable:
+            case vk::DynamicState::eStencilOp:
+            case vk::DynamicState::eCullMode:
+            case vk::DynamicState::eFrontFace:
+            case vk::DynamicState::eVertexInputBindingStride:
+                return bake_eds1;
+            case vk::DynamicState::eDepthBiasEnable:
+            case vk::DynamicState::eRasterizerDiscardEnable:
+            case vk::DynamicState::ePrimitiveRestartEnable:
+                return bake_eds2;
+            default:
+                return false;
+            }
+        };
+        dynamic_states.erase(std::remove_if(dynamic_states.begin(), dynamic_states.end(), is_baked),
+                             dynamic_states.end());
+        if (bake_eds1) {
+            std::ranges::replace(dynamic_states, vk::DynamicState::eViewportWithCount,
+                                 vk::DynamicState::eViewport);
+            std::ranges::replace(dynamic_states, vk::DynamicState::eScissorWithCount,
+                                 vk::DynamicState::eScissor);
+        }
     }
 
     const vk::PipelineDynamicStateCreateInfo dynamic_info = {
@@ -375,8 +455,12 @@ GraphicsPipeline::GraphicsPipeline(
     };
 
     // Required by spec unless VK_EXT_extended_dynamic_state3 is supported.
-    // In practice, we use dynamic state for all of it.
-    constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {};
+    // In practice, we use dynamic state for all of it, except on the mid-range tier without
+    // extended dynamic state, where the tests and stencil operations come from the key.
+    const vk::PipelineDepthStencilStateCreateInfo depth_stencil_info =
+        bake_eds1 ? BakedDepthStencilState(key.baked) : vk::PipelineDepthStencilStateCreateInfo{};
+    const bool needs_depth_stencil_info =
+        bake_eds1 || !instance.IsExtendedDynamicState3Supported();
 
     const vk::GraphicsPipelineCreateInfo pipeline_info = {
         .pNext = &pipeline_rendering_ci,
@@ -388,8 +472,7 @@ GraphicsPipeline::GraphicsPipeline(
         .pViewportState = &viewport_info,
         .pRasterizationState = &raster_chain.get(),
         .pMultisampleState = &sdata.multisampling,
-        .pDepthStencilState =
-            !instance.IsExtendedDynamicState3Supported() ? &depth_stencil_info : nullptr,
+        .pDepthStencilState = needs_depth_stencil_info ? &depth_stencil_info : nullptr,
         .pColorBlendState = &color_blending,
         .pDynamicState = &dynamic_info,
         .layout = *pipeline_layout,

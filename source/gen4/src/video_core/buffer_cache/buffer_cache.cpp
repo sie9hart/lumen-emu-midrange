@@ -18,6 +18,7 @@
 #include "video_core/buffer_cache/memory_tracker.h"
 #include "video_core/buffer_cache/staging_buffer_policy.h"
 #include "video_core/buffer_cache/vertex_buffer_bind_path.h"
+#include "video_core/renderer_vulkan/vk_baked_state.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -641,9 +642,10 @@ void BufferCache::BindVertexBuffers(const Vulkan::GraphicsPipeline& pipeline) {
     // setVertexInputEXT() above owns binding strides when vertex input is dynamic.
     // Repeating those strides through vkCmdBindVertexBuffers2 is redundant and can
     // violate VUID-vkCmdBindVertexBuffers2-pStrides-06209 when an unused guest
-    // fetch-shader stream has stride zero.
-    const auto bind_path =
-        SelectVertexBufferBindPath(instance.IsVertexInputDynamicState());
+    // fetch-shader stream has stride zero. On the mid-range tier without extended dynamic
+    // state the strides are baked into the pipeline (GraphicsPipelineKey::baked) instead.
+    const auto bind_path = SelectVertexBufferBindPath(instance.IsVertexInputDynamicState(),
+                                                      !Vulkan::BakesExtendedDynamicState());
     if (bind_path == VertexBufferBindPath::Core) {
         cmdbuf.bindVertexBuffers(0, num_buffers, host_buffers.data(), host_offsets.data());
     } else {

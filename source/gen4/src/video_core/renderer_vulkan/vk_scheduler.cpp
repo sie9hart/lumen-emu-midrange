@@ -7,6 +7,7 @@
 #include "common/thread.h"
 #include "imgui/renderer/texture_manager.h"
 #include "video_core/renderer_vulkan/render_end_attachment_barrier.h"
+#include "video_core/renderer_vulkan/vk_baked_state.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
@@ -279,30 +280,50 @@ void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {
 }
 
 void DynamicState::Commit(const Instance& instance, const vk::CommandBuffer& cmdbuf) {
+    // Mid-range tier: the state extended dynamic state (2) would set here is baked into the
+    // pipelines (GraphicsPipelineKey::baked) and its entry points are null. Its dirty flags are
+    // still cleared; the values stay tracked for diagnostics and the masks that depend on them.
+    const bool eds1 = !BakesExtendedDynamicState();
+    const bool eds2 = !BakesExtendedDynamicState2();
     if (dirty_state.viewports) {
         dirty_state.viewports = false;
-        cmdbuf.setViewportWithCount(viewports);
+        if (eds1) {
+            cmdbuf.setViewportWithCount(viewports);
+        } else if (!viewports.empty()) {
+            // Baked pipelines declare one viewport.
+            cmdbuf.setViewport(0, viewports.front());
+        }
     }
     if (dirty_state.scissors) {
         dirty_state.scissors = false;
-        cmdbuf.setScissorWithCount(scissors);
+        if (eds1) {
+            cmdbuf.setScissorWithCount(scissors);
+        } else if (!scissors.empty()) {
+            cmdbuf.setScissor(0, scissors.front());
+        }
     }
     if (dirty_state.depth_test_enabled) {
         dirty_state.depth_test_enabled = false;
-        cmdbuf.setDepthTestEnable(depth_test_enabled);
+        if (eds1) {
+            cmdbuf.setDepthTestEnable(depth_test_enabled);
+        }
     }
     if (dirty_state.depth_write_enabled) {
         dirty_state.depth_write_enabled = false;
         // Note that this must be set in a command buffer even if depth test is disabled.
-        cmdbuf.setDepthWriteEnable(depth_write_enabled);
+        if (eds1) {
+            cmdbuf.setDepthWriteEnable(depth_write_enabled);
+        }
     }
     if (depth_test_enabled && dirty_state.depth_compare_op) {
         dirty_state.depth_compare_op = false;
-        cmdbuf.setDepthCompareOp(depth_compare_op);
+        if (eds1) {
+            cmdbuf.setDepthCompareOp(depth_compare_op);
+        }
     }
     if (dirty_state.depth_bounds_test_enabled) {
         dirty_state.depth_bounds_test_enabled = false;
-        if (instance.IsDepthBoundsSupported()) {
+        if (eds1 && instance.IsDepthBoundsSupported()) {
             cmdbuf.setDepthBoundsTestEnable(depth_bounds_test_enabled);
         }
     }
@@ -314,7 +335,9 @@ void DynamicState::Commit(const Instance& instance, const vk::CommandBuffer& cmd
     }
     if (dirty_state.depth_bias_enabled) {
         dirty_state.depth_bias_enabled = false;
-        cmdbuf.setDepthBiasEnable(depth_bias_enabled);
+        if (eds2) {
+            cmdbuf.setDepthBiasEnable(depth_bias_enabled);
+        }
     }
     if (depth_bias_enabled && dirty_state.depth_bias) {
         dirty_state.depth_bias = false;
@@ -322,11 +345,16 @@ void DynamicState::Commit(const Instance& instance, const vk::CommandBuffer& cmd
     }
     if (dirty_state.stencil_test_enabled) {
         dirty_state.stencil_test_enabled = false;
-        cmdbuf.setStencilTestEnable(stencil_test_enabled);
+        if (eds1) {
+            cmdbuf.setStencilTestEnable(stencil_test_enabled);
+        }
     }
     if (stencil_test_enabled) {
-        if (dirty_state.stencil_front_ops && dirty_state.stencil_back_ops &&
-            stencil_front_ops == stencil_back_ops) {
+        if (!eds1) {
+            dirty_state.stencil_front_ops = false;
+            dirty_state.stencil_back_ops = false;
+        } else if (dirty_state.stencil_front_ops && dirty_state.stencil_back_ops &&
+                   stencil_front_ops == stencil_back_ops) {
             dirty_state.stencil_front_ops = false;
             dirty_state.stencil_back_ops = false;
             cmdbuf.setStencilOp(vk::StencilFaceFlagBits::eFrontAndBack, stencil_front_ops.fail_op,
@@ -401,19 +429,27 @@ void DynamicState::Commit(const Instance& instance, const vk::CommandBuffer& cmd
     }
     if (dirty_state.primitive_restart_enable) {
         dirty_state.primitive_restart_enable = false;
-        cmdbuf.setPrimitiveRestartEnable(primitive_restart_enable);
+        if (eds2) {
+            cmdbuf.setPrimitiveRestartEnable(primitive_restart_enable);
+        }
     }
     if (dirty_state.rasterizer_discard_enable) {
         dirty_state.rasterizer_discard_enable = false;
-        cmdbuf.setRasterizerDiscardEnable(rasterizer_discard_enable);
+        if (eds2) {
+            cmdbuf.setRasterizerDiscardEnable(rasterizer_discard_enable);
+        }
     }
     if (dirty_state.cull_mode) {
         dirty_state.cull_mode = false;
-        cmdbuf.setCullMode(cull_mode);
+        if (eds1) {
+            cmdbuf.setCullMode(cull_mode);
+        }
     }
     if (dirty_state.front_face) {
         dirty_state.front_face = false;
-        cmdbuf.setFrontFace(front_face);
+        if (eds1) {
+            cmdbuf.setFrontFace(front_face);
+        }
     }
     if (dirty_state.blend_constants) {
         dirty_state.blend_constants = false;

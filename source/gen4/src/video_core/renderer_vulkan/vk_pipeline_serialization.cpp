@@ -9,6 +9,7 @@
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/info.h"
 #include "video_core/cache_storage.h"
+#include "video_core/renderer_vulkan/vk_device_profile.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/mobile_render_target.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -23,6 +24,14 @@ static constexpr u32 ShaderMetaVersion = 14u;
 static constexpr u32 ReducedColorPassVersion = 13u;
 static constexpr u32 OldestShaderMetaVersion = 12u;
 static constexpr u32 PipelineKeyVersion = 3u;
+// Mid-range tier: graphics keys there carry the baked pipeline state (GraphicsPipelineKey::baked)
+// and are longer, so they are tagged apart from the keys above and neither is read as the
+// other. Raise the low byte when the baked state changes.
+static constexpr u32 MidRangePipelineKeyVersion = 0x80000000u | (PipelineKeyVersion << 8) | 1u;
+
+static u32 CurrentPipelineKeyVersion() {
+    return Vulkan::UsingMidRangeTier() ? MidRangePipelineKeyVersion : PipelineKeyVersion;
+}
 } // namespace Serialization
 
 namespace Vulkan {
@@ -36,7 +45,7 @@ void RegisterPipelineData(const ComputePipelineKey& key,
     Serialization::Archive ar{};
     Serialization::Writer pldata{ar};
 
-    pldata.Write(Serialization::PipelineKeyVersion);
+    pldata.Write(Serialization::CurrentPipelineKeyVersion());
     pldata.Write(u32{1}); // compute
 
     key.Serialize(ar);
@@ -55,7 +64,7 @@ void RegisterPipelineData(const GraphicsPipelineKey& key, u64 hash,
     Serialization::Archive ar{};
     Serialization::Writer pldata{ar};
 
-    pldata.Write(Serialization::PipelineKeyVersion);
+    pldata.Write(Serialization::CurrentPipelineKeyVersion());
     pldata.Write(u32{0}); // graphics
 
     key.Serialize(ar);
@@ -206,13 +215,15 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
 void GraphicsPipelineKey::Serialize(Serialization::Archive& ar) const {
     Serialization::Writer key{ar};
 
-    key.Write(this, sizeof(*this));
+    // The baked state is written only on the mid-range tier (see CurrentPipelineKeyVersion).
+    key.Write(this, IdentitySize());
 }
 
 bool GraphicsPipelineKey::Deserialize(Serialization::Archive& ar) {
     Serialization::Reader key{ar};
 
-    key.Read(this, sizeof(*this));
+    std::memset(&baked, 0, sizeof(baked));
+    key.Read(this, IdentitySize());
     return true;
 }
 
@@ -388,7 +399,7 @@ void PipelineCache::WarmUp() {
 
             u32 version{};
             pldata.Read(version);
-            if (version != Serialization::PipelineKeyVersion) {
+            if (version != Serialization::CurrentPipelineKeyVersion()) {
                 return;
             }
 
