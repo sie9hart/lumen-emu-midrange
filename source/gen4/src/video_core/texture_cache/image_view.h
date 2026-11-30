@@ -18,6 +18,7 @@ struct ImageResource;
 
 namespace Vulkan {
 class Instance;
+class RenderPassCache;
 class Scheduler;
 } // namespace Vulkan
 
@@ -75,11 +76,20 @@ struct ImageView {
     ImageView& operator=(const ImageView&) = delete;
 
     ImageView(ImageView&&) = default;
-    ImageView& operator=(ImageView&&) = default;
+    ImageView& operator=(ImageView&& other) noexcept;
 
     ImageViewInfo info;
     vk::ImageAspectFlags aspect_mask;
+    /// The format the view was created with (after depth and support fallbacks) and the sample
+    /// count of the backing image it views. The mid-range tier builds render passes from them.
+    vk::Format format{vk::Format::eUndefined};
+    vk::SampleCountFlagBits samples{vk::SampleCountFlagBits::e1};
+    /// Mid-range tier: the cache whose framebuffers may reference this view (null otherwise).
+    Vulkan::RenderPassCache* render_passes{};
     vk::UniqueImageView image_view;
+
+private:
+    void ForgetFramebuffers() noexcept;
 };
 
 } // namespace VideoCore

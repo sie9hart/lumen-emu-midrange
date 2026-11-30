@@ -19,6 +19,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_memory_budget.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
+#include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_startup_error.h"
 
 #include <vk_mem_alloc.h>
@@ -1096,6 +1097,11 @@ void Instance::CreateDevice() {
     }
 
     CreateAllocator();
+
+    // Mid-range tier: without dynamic rendering every pass goes through cached render passes.
+    if (!GetDeviceTier().dynamic_rendering) {
+        render_pass_cache = std::make_unique<RenderPassCache>(*device, properties.limits);
+    }
 }
 
 void Instance::CreateAllocator() {

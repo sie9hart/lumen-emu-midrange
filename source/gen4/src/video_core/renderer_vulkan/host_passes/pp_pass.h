@@ -10,6 +10,7 @@
 namespace Vulkan {
 class Instance;
 class Frame;
+class RenderPassCache;
 }
 
 namespace Vulkan::HostPasses {
@@ -30,6 +31,9 @@ public:
 private:
     vk::Device device{};
     bool uses_push_descriptors{};
+    // Mid-range tier: the pass draws through a cached render pass (null with dynamic rendering).
+    RenderPassCache* render_passes{};
+    vk::Format color_format{};
     // Pool sizes must outlive desc_heap (DescriptorHeap stores a span to it).
     static constexpr std::array<vk::DescriptorPoolSize, 1> pool_sizes{{
         {vk::DescriptorType::eCombinedImageSampler, 64},

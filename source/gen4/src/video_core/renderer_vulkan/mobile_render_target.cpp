@@ -5,6 +5,7 @@
 #include <cmath>
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include <vk_mem_alloc.h>
 
 namespace Vulkan {
@@ -16,6 +17,14 @@ struct MobileColorTarget {
     VideoCore::UniqueImage image;
     vk::UniqueImageView view;
     u64 last_used_tick{};
+    // Mid-range tier: cached framebuffers may reference the view.
+    RenderPassCache* render_passes{};
+
+    ~MobileColorTarget() {
+        if (render_passes && view) {
+            render_passes->ForgetView(*view);
+        }
+    }
 };
 
 namespace {
@@ -65,6 +74,7 @@ std::shared_ptr<MobileColorTarget> CreateTarget(const Instance& instance, vk::Fo
         return {};
     }
     target->view = std::move(view.value);
+    target->render_passes = instance.RenderPasses();
     return target;
 }
 

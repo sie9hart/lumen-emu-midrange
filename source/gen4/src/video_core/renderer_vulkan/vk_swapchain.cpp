@@ -14,6 +14,7 @@
 #include "lumen/succi_benchmark.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_startup_error.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 #include "video_core/renderer_vulkan/vk_swapchain_policy.h"
@@ -524,6 +525,9 @@ void Swapchain::Destroy() {
     }
 
     for (auto& image_view : images_view) {
+        if (auto* const render_passes = instance.RenderPasses()) {
+            render_passes->ForgetView(image_view);
+        }
         device.destroyImageView(image_view);
     }
     images_view.clear();
@@ -585,6 +589,9 @@ Swapchain::CreationResult Swapchain::SetupImages() {
     images_view.resize(image_count);
     for (u32 i = 0; i < image_count; ++i) {
         if (images_view[i]) {
+            if (auto* const render_passes = instance.RenderPasses()) {
+                render_passes->ForgetView(images_view[i]);
+            }
             device.destroyImageView(images_view[i]);
         }
         auto [im_view_result, im_view] = device.createImageView(vk::ImageViewCreateInfo{

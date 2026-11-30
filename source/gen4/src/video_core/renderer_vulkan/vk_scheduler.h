@@ -12,6 +12,7 @@
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_primitive.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
+#include "video_core/renderer_vulkan/vk_render_pass_pairing.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 
 namespace tracy {
@@ -36,6 +37,11 @@ struct RenderAttachment {
             bool stencil_clear;
         };
     };
+    /// The view's format and the image's sample count. Dynamic rendering never needs them; the
+    /// render passes of the mid-range tier are built from them, so every producer fills them
+    /// (a zero `samples` reads as one sample).
+    vk::Format format;
+    vk::SampleCountFlagBits samples;
 };
 static_assert(std::has_unique_object_representations_v<RenderAttachment>);
 
@@ -448,6 +454,8 @@ public:
     static std::mutex submit_mutex;
 
 private:
+    /// Mid-range tier: opens `render_state` as a cached render pass (no dynamic rendering).
+    void BeginRenderPass();
     void PublishMobileColorTarget();
     void AllocateWorkerCommandBuffers();
 
@@ -478,6 +486,7 @@ private:
     vk::Image mobile_destination{};
     vk::Extent2D mobile_destination_extent{};
     bool is_rendering = false;
+    RenderPassPairing render_pass_pairing;
     u32 pending_commands{};
     tracy::VkCtxScope* profiler_scope{};
 };

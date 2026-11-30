@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstring>
 #include <exception>
 #include <ranges>
 
@@ -427,6 +428,60 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(bool automatic_direct
         fetch_shader.reset();
     }
     return it->second.get();
+}
+
+const GraphicsPipeline* PipelineCache::GetRenderPassVariant(const GraphicsPipeline& base,
+                                                            const RenderPassFormats& formats) {
+    const auto& base_key = base.GetGraphicsKey();
+    const RenderPassFormats canonical = RenderPassCache::Canonical(formats);
+    const u64 hash = HashCombine(static_cast<u64>(std::hash<GraphicsPipelineKey>{}(base_key)),
+                                 static_cast<u64>(XXH3_64bits(&canonical, sizeof(canonical))));
+    const auto [first, last] = render_pass_variants.equal_range(hash);
+    for (auto it = first; it != last; ++it) {
+        if (it->second.key == base_key &&
+            std::memcmp(&it->second.formats, &canonical, sizeof(canonical)) == 0) {
+            return it->second.pipeline.get();
+        }
+    }
+
+    // The variant reuses the stages, runtime infos and modules the last graphics key refresh
+    // bound, so it is only created while they still belong to `base`.
+    bool stages_current = graphics_key == base_key;
+    const auto base_stages = base.GetStages();
+    for (u32 i = 0; i < MaxShaderStages && i < base_stages.size(); ++i) {
+        stages_current &= infos[i] == base_stages[i];
+    }
+    if (!stages_current) {
+        LOG_ERROR(Render_Vulkan,
+                  "Mid-range tier: render pass variant requested for a pipeline whose stages "
+                  "are no longer bound");
+        return nullptr;
+    }
+
+    const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(base_key);
+    LOG_INFO(Render_Vulkan,
+             "Mid-range tier: compiling render pass variant of graphics pipeline {:#x} "
+             "(depth {}, {} colours)",
+             pipeline_hash, vk::to_string(canonical.depth), canonical.num_colors);
+    std::unique_ptr<GraphicsPipeline> variant;
+    GraphicsPipeline::SerializationSupport sdata{};
+    try {
+        auto cache_lock = pipeline_cache.Lock();
+        variant = std::make_unique<GraphicsPipeline>(
+            instance, scheduler, desc_heap, profile, base_key, *pipeline_cache, infos,
+            runtime_infos, base.GetFetchShader(), modules, sdata, false, &canonical);
+    } catch (const std::exception& ex) {
+        LOG_ERROR(Render_Vulkan, "Render pass variant of graphics pipeline {:#x} failed: {}",
+                  pipeline_hash, ex.what());
+        variant.reset();
+    }
+    // A failed variant is cached as null so the draw is skipped without recompiling each time.
+    const auto it = render_pass_variants.emplace(hash, RenderPassVariant{
+                                                           .key = base_key,
+                                                           .formats = canonical,
+                                                           .pipeline = std::move(variant),
+                                                       });
+    return it->second.pipeline.get();
 }
 
 const ComputePipeline* PipelineCache::GetComputePipeline() {

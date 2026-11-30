@@ -10,6 +10,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
+#include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
 #include <boost/container/static_vector.hpp>
@@ -20,6 +21,8 @@ void PostProcessingPass::Create(const Instance& instance, MasterSemaphore* maste
                                 const vk::Format surface_format) {
     device = instance.GetDevice();
     uses_push_descriptors = instance.IsPushDescriptorSupported();
+    render_passes = instance.RenderPasses();
+    color_format = surface_format;
     desc_heap = DescriptorHeap{instance, master_semaphore, pool_sizes, 64};
     static const std::array pp_shaders{
         HostShaders::FS_TRI_VERT,
@@ -91,6 +94,14 @@ void PostProcessingPass::Create(const Instance& instance, MasterSemaphore* maste
         .colorAttachmentCount = pp_color_formats.size(),
         .pColorAttachmentFormats = pp_color_formats.data(),
     };
+    vk::RenderPass render_pass{};
+    if (render_passes) {
+        RenderPassFormats formats{};
+        formats.colors[0] = surface_format;
+        formats.color_samples[0] = vk::SampleCountFlagBits::e1;
+        formats.num_colors = 1;
+        render_pass = render_passes->GetCompatible(formats);
+    }
 
     const vk::PipelineVertexInputStateCreateInfo vertex_input_info{
         .vertexBindingDescriptionCount = 0u,
@@ -163,7 +174,7 @@ void PostProcessingPass::Create(const Instance& instance, MasterSemaphore* maste
     };
 
     const vk::GraphicsPipelineCreateInfo pipeline_info{
-        .pNext = &pipeline_rendering_ci,
+        .pNext = render_pass ? nullptr : &pipeline_rendering_ci,
         .stageCount = shaders_ci.size(),
         .pStages = shaders_ci.data(),
         .pVertexInputState = &vertex_input_info,
@@ -174,6 +185,8 @@ void PostProcessingPass::Create(const Instance& instance, MasterSemaphore* maste
         .pColorBlendState = &color_blending,
         .pDynamicState = &dynamic_info,
         .layout = *pipeline_layout,
+        .renderPass = render_pass,
+        .subpass = 0,
     };
 
     pipeline = Check<"create post process pipeline">(device.createGraphicsPipelineUnique(
@@ -279,9 +292,27 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
     cmdbuf.pushConstants(*pipeline_layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(Settings),
                          &settings);
 
-    cmdbuf.beginRendering(rendering_info);
-    cmdbuf.draw(3, 1, 0, 0);
-    cmdbuf.endRendering();
+    if (render_passes) {
+        // Mid-range tier: the same clear-and-draw through a cached render pass.
+        RenderPassBegin begin{};
+        begin.colors[0] = RenderPassAttachment{
+            .view = frame.image_view,
+            .format = color_format,
+            .samples = vk::SampleCountFlagBits::e1,
+            .layout = vk::ImageLayout::eColorAttachmentOptimal,
+            .load_op = vk::AttachmentLoadOp::eClear,
+            .store_op = vk::AttachmentStoreOp::eStore,
+        };
+        begin.num_colors = 1;
+        begin.extent = vk::Extent2D{frame.width, frame.height};
+        render_passes->Begin(cmdbuf, begin);
+        cmdbuf.draw(3, 1, 0, 0);
+        RenderPassCache::End(cmdbuf);
+    } else {
+        cmdbuf.beginRendering(rendering_info);
+        cmdbuf.draw(3, 1, 0, 0);
+        cmdbuf.endRendering();
+    }
 
     const auto post_barrier = vk::ImageMemoryBarrier2{
         .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,

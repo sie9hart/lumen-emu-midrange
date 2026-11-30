@@ -25,6 +25,7 @@
 #include "video_core/renderer_vulkan/mobile_render_target.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/texture_cache/image.h"
 
 #include <algorithm>
@@ -815,6 +816,9 @@ Presenter::~Presenter() {
 
     const vk::Device device = instance.GetDevice();
     for (auto& frame : present_frames) {
+        if (auto* const render_passes = instance.RenderPasses()) {
+            render_passes->ForgetView(frame.image_view);
+        }
         device.destroyImageView(frame.image_view);
         vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
         device.destroyFence(frame.present_done);
@@ -831,6 +835,9 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
         ImGui::Vulkan::RemoveTexture(frame->imgui_texture);
     }
     if (frame->image_view) {
+        if (auto* const render_passes = instance.RenderPasses()) {
+            render_passes->ForgetView(frame->image_view);
+        }
         device.destroyImageView(frame->image_view);
     }
     if (frame->image) {
@@ -1176,8 +1183,25 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
         .pImageMemoryBarriers = &pre_barrier,
     });
 
-    cmdbuf.beginRendering(rendering_info);
-    cmdbuf.endRendering();
+    if (auto* const render_passes = instance.RenderPasses()) {
+        // Mid-range tier: the same clear through a cached render pass.
+        RenderPassBegin begin{};
+        begin.colors[0] = RenderPassAttachment{
+            .view = frame->image_view,
+            .format = frame_format,
+            .samples = vk::SampleCountFlagBits::e1,
+            .layout = vk::ImageLayout::eColorAttachmentOptimal,
+            .load_op = vk::AttachmentLoadOp::eClear,
+            .store_op = vk::AttachmentStoreOp::eStore,
+        };
+        begin.num_colors = 1;
+        begin.extent = vk::Extent2D{frame->width, frame->height};
+        render_passes->Begin(cmdbuf, begin);
+        RenderPassCache::End(cmdbuf);
+    } else {
+        cmdbuf.beginRendering(rendering_info);
+        cmdbuf.endRendering();
+    }
 
     cmdbuf.pipelineBarrier2(vk::DependencyInfo{
         .imageMemoryBarrierCount = 1,

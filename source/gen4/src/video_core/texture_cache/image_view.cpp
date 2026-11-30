@@ -5,6 +5,7 @@
 #include "shader_recompiler/resource.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/texture_cache/image.h"
 #include "video_core/texture_cache/image_view.h"
 
@@ -102,11 +103,14 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
     }
 
     aspect_mask = aspect;
+    this->format = instance.GetSupportedFormat(format, image.format_features);
+    samples = image.backing ? image.backing->image.image_ci.samples : vk::SampleCountFlagBits::e1;
+    render_passes = instance.RenderPasses();
     const vk::ImageViewCreateInfo image_view_ci = {
         .pNext = &usage_ci,
         .image = image.GetImage(),
         .viewType = ConvertImageViewType(info.type),
-        .format = instance.GetSupportedFormat(format, image.format_features),
+        .format = this->format,
         .components = info.mapping,
         .subresourceRange{
             .aspectMask = aspect,
@@ -137,6 +141,28 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
         info.range.base.layer + info.range.extent.layers - 1, view_aspect);
 }
 
-ImageView::~ImageView() = default;
+ImageView::~ImageView() {
+    ForgetFramebuffers();
+}
+
+ImageView& ImageView::operator=(ImageView&& other) noexcept {
+    if (this != &other) {
+        // The view being replaced is destroyed by the move below; drop its framebuffers first.
+        ForgetFramebuffers();
+        info = std::move(other.info);
+        aspect_mask = other.aspect_mask;
+        format = other.format;
+        samples = other.samples;
+        render_passes = other.render_passes;
+        image_view = std::move(other.image_view);
+    }
+    return *this;
+}
+
+void ImageView::ForgetFramebuffers() noexcept {
+    if (render_passes && image_view) {
+        render_passes->ForgetView(*image_view);
+    }
+}
 
 } // namespace VideoCore

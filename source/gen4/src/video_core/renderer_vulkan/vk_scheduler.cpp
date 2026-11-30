@@ -8,6 +8,7 @@
 #include "imgui/renderer/texture_manager.h"
 #include "video_core/renderer_vulkan/render_end_attachment_barrier.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
 namespace Vulkan {
@@ -41,6 +42,10 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     EndRendering();
     is_rendering = true;
     render_state = new_state;
+    if (instance.RenderPasses()) {
+        BeginRenderPass();
+        return;
+    }
 
     std::array<vk::RenderingAttachmentInfo, 8> color_attachments;
     for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
@@ -89,12 +94,80 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     current_cmdbuf.beginRendering(rendering_info);
 }
 
+void Scheduler::BeginRenderPass() {
+    // Mid-range tier: the begin above, expressed as a cached render pass and framebuffer. The
+    // load ops follow the same clear flags, and the layouts stay whatever the barrier tracker
+    // left the images in, so the pass itself transitions nothing. There is no continuation
+    // across command buffers: a submit ends the pass and the next BeginRendering reopens it
+    // with the caller's flags, exactly like the dynamic rendering path.
+    RenderPassBegin begin{};
+    begin.num_colors = render_state.num_color_attachments;
+    for (u32 i = 0; i < begin.num_colors; ++i) {
+        const auto& cb = render_state.color_attachments[i];
+        if (!cb.image_view) {
+            continue; // VK_ATTACHMENT_UNUSED
+        }
+        ASSERT_MSG(cb.format != vk::Format::eUndefined,
+                   "Mid-range tier: colour attachment {} has no format", i);
+        begin.colors[i] = RenderPassAttachment{
+            .view = cb.image_view,
+            .format = cb.format,
+            .samples = cb.samples == vk::SampleCountFlagBits{} ? vk::SampleCountFlagBits::e1
+                                                                : cb.samples,
+            .layout = cb.image_layout,
+            .load_op = cb.is_clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad,
+            .store_op = vk::AttachmentStoreOp::eStore,
+            .clear = vk::ClearValue{.color = vk::ClearColorValue{.uint32 = cb.clear_value}},
+        };
+    }
+
+    // Dynamic rendering takes depth and stencil as two attachments over one view; a render
+    // pass has a single depth/stencil attachment whose aspects carry their own ops. An aspect
+    // the pass does not use is loaded and stored, so it survives as with a null attachment.
+    const auto& db = render_state.depth_stencil_attachment;
+    if (db.image_view && (db.has_depth || db.has_stencil)) {
+        ASSERT_MSG(db.format != vk::Format::eUndefined,
+                   "Mid-range tier: depth attachment has no format");
+        begin.depth_stencil = RenderPassAttachment{
+            .view = db.image_view,
+            .format = db.format,
+            .samples = db.samples == vk::SampleCountFlagBits{} ? vk::SampleCountFlagBits::e1
+                                                                : db.samples,
+            .layout = db.image_layout,
+            .load_op = db.has_depth && db.depth_clear ? vk::AttachmentLoadOp::eClear
+                                                      : vk::AttachmentLoadOp::eLoad,
+            .store_op = db.has_depth ? render_state.depth_store : vk::AttachmentStoreOp::eStore,
+            .stencil_load_op = db.has_stencil && db.stencil_clear ? vk::AttachmentLoadOp::eClear
+                                                                  : vk::AttachmentLoadOp::eLoad,
+            .stencil_store_op =
+                db.has_stencil ? render_state.stencil_store : vk::AttachmentStoreOp::eStore,
+            .clear = vk::ClearValue{.depthStencil =
+                                        vk::ClearDepthStencilValue{
+                                            .depth = std::bit_cast<float>(db.clear_value[0]),
+                                            .stencil = db.clear_value[1],
+                                        }},
+        };
+    }
+    begin.extent = vk::Extent2D{render_state.width, render_state.height};
+    begin.layers = render_state.num_layers;
+
+    instance.RenderPasses()->Begin(current_cmdbuf, begin);
+    render_pass_pairing.OnBegin();
+}
+
 void Scheduler::EndRendering() {
     if (!is_rendering) {
         return;
     }
     is_rendering = false;
-    current_cmdbuf.endRendering();
+    if (!instance.RenderPasses()) {
+        current_cmdbuf.endRendering();
+    } else if (render_pass_pairing.OnEnd()) {
+        RenderPassCache::End(current_cmdbuf);
+    } else {
+        // Recording an end without a begin in this command buffer crashes some drivers.
+        LOG_ERROR(Render_Vulkan, "Mid-range tier: render pass end without a begin dropped");
+    }
     if (mobile_destination) {
         PublishMobileColorTarget();
     }
@@ -185,6 +258,7 @@ void Scheduler::AllocateWorkerCommandBuffers() {
     };
 
     current_cmdbuf = command_pool.Commit();
+    render_pass_pairing.OnSwap();
     Check(current_cmdbuf.begin(begin_info));
 
     // Invalidate dynamic state so it gets applied to the new command buffer.

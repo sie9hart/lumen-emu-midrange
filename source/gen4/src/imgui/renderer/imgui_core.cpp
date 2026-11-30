@@ -21,6 +21,7 @@
 #include "sdl_window.h"
 #include "texture_manager.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
+#include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 
 static void CheckVkResult(const vk::Result err) {
     LOG_ERROR(ImGui, "Vulkan error {}", vk::to_string(err));
@@ -35,6 +36,19 @@ static std::deque<std::pair<bool, ImGui::Layer*>> change_layers{};
 static std::mutex change_layers_mutex{};
 
 static ImGuiID dock_id;
+
+// Mid-range tier: without dynamic rendering the overlay draws through the renderer's cached
+// render passes. Null on devices with dynamic rendering.
+static ::Vulkan::RenderPassCache* render_passes{};
+static vk::Format overlay_format{vk::Format::eUndefined};
+
+static vk::RenderPass OverlayRenderPass(vk::Format surface_format) {
+    ::Vulkan::RenderPassFormats formats{};
+    formats.colors[0] = surface_format;
+    formats.color_samples[0] = vk::SampleCountFlagBits::e1;
+    formats.num_colors = 1;
+    return render_passes->GetCompatible(formats);
+}
 static std::atomic<std::uint32_t> force_gamepad_input_capture_count{0};
 
 namespace ImGui {
@@ -130,7 +144,10 @@ void Initialize(const ::Vulkan::Instance& instance, const Frontend::WindowSDL& w
         .surface_format = surface_format,
         .allocator = allocator,
         .check_vk_result_fn = &CheckVkResult,
+        .get_render_pass = instance.RenderPasses() ? &OverlayRenderPass : nullptr,
     };
+    render_passes = instance.RenderPasses();
+    overlay_format = surface_format;
     std::fprintf(stderr, "LUMEN_HOST_IMGUI_VK\n");
     Vulkan::Init(vk_info);
     std::fprintf(stderr, "LUMEN_HOST_IMGUI_VK_READY\n");
@@ -155,6 +172,7 @@ void OnResize() {
 }
 
 void OnSurfaceFormatChange(vk::Format surface_format) {
+    overlay_format = surface_format;
     Vulkan::OnSurfaceFormatChange(surface_format);
 }
 
@@ -284,9 +302,27 @@ void Render(const vk::CommandBuffer& cmdbuf, const vk::ImageView& image_view,
     render_info.layerCount = 1;
     render_info.colorAttachmentCount = 1;
     render_info.pColorAttachments = color_attachments;
-    cmdbuf.beginRendering(render_info);
-    Vulkan::RenderDrawData(*draw_data, cmdbuf);
-    cmdbuf.endRendering();
+    if (render_passes) {
+        // Mid-range tier: the same clear-and-draw through a cached render pass.
+        ::Vulkan::RenderPassBegin begin{};
+        begin.colors[0] = ::Vulkan::RenderPassAttachment{
+            .view = image_view,
+            .format = overlay_format,
+            .samples = vk::SampleCountFlagBits::e1,
+            .layout = vk::ImageLayout::eColorAttachmentOptimal,
+            .load_op = vk::AttachmentLoadOp::eClear,
+            .store_op = vk::AttachmentStoreOp::eStore,
+        };
+        begin.num_colors = 1;
+        begin.extent = extent;
+        render_passes->Begin(cmdbuf, begin);
+        Vulkan::RenderDrawData(*draw_data, cmdbuf);
+        ::Vulkan::RenderPassCache::End(cmdbuf);
+    } else {
+        cmdbuf.beginRendering(render_info);
+        Vulkan::RenderDrawData(*draw_data, cmdbuf);
+        cmdbuf.endRendering();
+    }
     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
         cmdbuf.endDebugUtilsLabelEXT();
     }

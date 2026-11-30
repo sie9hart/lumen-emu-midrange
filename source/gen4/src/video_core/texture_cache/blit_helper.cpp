@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/texture_cache/blit_helper.h"
@@ -86,7 +87,11 @@ void BlitHelper::ReinterpretColorAsMsDepth(u32 width, u32 height, u32 num_sample
         instance.GetDevice().createImageView(depth_view_ci);
     ASSERT_MSG(depth_view_result == vk::Result::eSuccess, "Failed to create image view: {}",
                vk::to_string(depth_view_result));
-    scheduler.DeferOperation([device = instance.GetDevice(), color_view, depth_view] {
+    scheduler.DeferOperation([device = instance.GetDevice(),
+                              render_passes = instance.RenderPasses(), color_view, depth_view] {
+        if (render_passes) {
+            render_passes->ForgetView(depth_view);
+        }
         device.destroyImageView(color_view);
         device.destroyImageView(depth_view);
     });
@@ -99,6 +104,8 @@ void BlitHelper::ReinterpretColorAsMsDepth(u32 width, u32 height, u32 num_sample
     state.depth_stencil_attachment.image_layout = vk::ImageLayout::eDepthAttachmentOptimal;
     state.depth_stencil_attachment.has_depth = true;
     state.depth_stencil_attachment.depth_clear = true;
+    state.depth_stencil_attachment.format = dst_pixel_format;
+    state.depth_stencil_attachment.samples = ToSampleCount(num_samples);
     scheduler.BeginRendering(state);
 
     const auto cmdbuf = scheduler.CommandBuffer();
@@ -196,7 +203,11 @@ void BlitHelper::CopyBetweenMsImages(u32 width, u32 height, u32 num_samples,
     const auto [dst_view_result, dst_view] = instance.GetDevice().createImageView(dst_view_ci);
     ASSERT_MSG(dst_view_result == vk::Result::eSuccess, "Failed to create image view: {}",
                vk::to_string(dst_view_result));
-    scheduler.DeferOperation([device = instance.GetDevice(), src_view, dst_view] {
+    scheduler.DeferOperation([device = instance.GetDevice(),
+                              render_passes = instance.RenderPasses(), src_view, dst_view] {
+        if (render_passes) {
+            render_passes->ForgetView(dst_view);
+        }
         device.destroyImageView(src_view);
         device.destroyImageView(dst_view);
     });
@@ -209,6 +220,8 @@ void BlitHelper::CopyBetweenMsImages(u32 width, u32 height, u32 num_samples,
     state.color_attachments[0].image_view = dst_view;
     state.color_attachments[0].image_layout = vk::ImageLayout::eColorAttachmentOptimal;
     state.color_attachments[0].is_clear = true;
+    state.color_attachments[0].format = pixel_format;
+    state.color_attachments[0].samples = ToSampleCount(num_samples);
     scheduler.BeginRendering(state);
 
     const auto cmdbuf = scheduler.CommandBuffer();
@@ -349,6 +362,14 @@ void BlitHelper::CreateColorToMSDepthPipeline(const MsPipelineKey& key) {
         .depthAttachmentFormat = key.attachment_format,
         .stencilAttachmentFormat = vk::Format::eUndefined,
     };
+    // Mid-range tier: a render pass compatible with the one ReinterpretColorAsMsDepth opens.
+    vk::RenderPass render_pass{};
+    if (auto* const render_passes = instance.RenderPasses()) {
+        render_pass = render_passes->GetCompatible(Vulkan::RenderPassFormats{
+            .depth = key.attachment_format,
+            .depth_samples = ToSampleCount(key.num_samples),
+        });
+    }
 
     const vk::PipelineColorBlendStateCreateInfo color_blending{};
     const vk::PipelineViewportStateCreateInfo viewport_info{};
@@ -356,7 +377,7 @@ void BlitHelper::CreateColorToMSDepthPipeline(const MsPipelineKey& key) {
     const vk::PipelineRasterizationStateCreateInfo raster_state{.lineWidth = 1.f};
 
     const vk::GraphicsPipelineCreateInfo pipeline_info = {
-        .pNext = &pipeline_rendering_ci,
+        .pNext = render_pass ? nullptr : &pipeline_rendering_ci,
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),
         .pVertexInputState = &vertex_input_info,
@@ -368,6 +389,8 @@ void BlitHelper::CreateColorToMSDepthPipeline(const MsPipelineKey& key) {
         .pColorBlendState = &color_blending,
         .pDynamicState = &dynamic_info,
         .layout = *single_texture_pl_layout,
+        .renderPass = render_pass,
+        .subpass = 0,
     };
 
     auto [pipeline_result, pipeline] =
@@ -416,6 +439,15 @@ void BlitHelper::CreateMsCopyPipeline(const MsPipelineKey& key) {
         .depthAttachmentFormat = vk::Format::eUndefined,
         .stencilAttachmentFormat = vk::Format::eUndefined,
     };
+    // Mid-range tier: a render pass compatible with the one CopyBetweenMsImages opens.
+    vk::RenderPass render_pass{};
+    if (auto* const render_passes = instance.RenderPasses()) {
+        Vulkan::RenderPassFormats formats{};
+        formats.colors[0] = key.attachment_format;
+        formats.color_samples[0] = ToSampleCount(key.num_samples);
+        formats.num_colors = 1;
+        render_pass = render_passes->GetCompatible(formats);
+    }
 
     const vk::PipelineColorBlendAttachmentState attachment = {
         .blendEnable = false,
@@ -434,7 +466,7 @@ void BlitHelper::CreateMsCopyPipeline(const MsPipelineKey& key) {
     const vk::PipelineRasterizationStateCreateInfo raster_state{.lineWidth = 1.f};
 
     const vk::GraphicsPipelineCreateInfo pipeline_info = {
-        .pNext = &pipeline_rendering_ci,
+        .pNext = render_pass ? nullptr : &pipeline_rendering_ci,
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),
         .pVertexInputState = &vertex_input_info,
@@ -446,6 +478,8 @@ void BlitHelper::CreateMsCopyPipeline(const MsPipelineKey& key) {
         .pColorBlendState = &color_blending,
         .pDynamicState = &dynamic_info,
         .layout = *single_texture_pl_layout,
+        .renderPass = render_pass,
+        .subpass = 0,
     };
 
     auto [pipeline_result, pipeline] =

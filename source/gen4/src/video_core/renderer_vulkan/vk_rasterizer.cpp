@@ -20,11 +20,14 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/mobile_render_target.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/image_cpu_readback.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 
 #include <vk_mem_alloc.h>
@@ -55,6 +58,56 @@ static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     push_data.yoffset = regs.viewport_control.yoffset_enable ? regs.viewports[0].yoffset : 0.f;
     push_data.yscale = regs.viewport_control.yscale_enable ? regs.viewports[0].yscale : 1.f;
     return push_data;
+}
+
+/// Mid-range tier: the formats of the render pass Scheduler::BeginRenderPass opens for `state`
+/// (the same attachment selection, so the two can be compared before anything is recorded).
+static RenderPassFormats AttachmentFormats(const RenderState& state) {
+    RenderPassFormats formats{};
+    formats.num_colors = std::min<u32>(state.num_color_attachments, formats.colors.size());
+    for (u32 i = 0; i < formats.num_colors; ++i) {
+        const auto& cb = state.color_attachments[i];
+        if (!cb.image_view) {
+            continue;
+        }
+        formats.colors[i] = cb.format;
+        formats.color_samples[i] = cb.samples;
+    }
+    const auto& db = state.depth_stencil_attachment;
+    if (db.image_view && (db.has_depth || db.has_stencil)) {
+        formats.depth = db.format;
+        formats.depth_samples = db.samples;
+    }
+    return RenderPassCache::Canonical(formats);
+}
+
+/// Mid-range tier: the pipeline to draw `state` with. A render pass, unlike dynamic rendering,
+/// requires the pipeline's render pass to be compatible with the pass the draw is recorded in.
+/// The formats a pipeline predicts from its key can differ from the views the texture cache
+/// binds, so on a mismatch a variant created against the actual formats is used. Returns null
+/// when no compatible pipeline exists; the draw must then be skipped.
+static const GraphicsPipeline* RenderPassPipeline(PipelineCache& pipeline_cache,
+                                                  const GraphicsPipeline* pipeline,
+                                                  const RenderState& state) {
+    const RenderPassFormats formats = AttachmentFormats(state);
+    if (RenderPassCache::Compatible(pipeline->GetRenderPassFormats(), formats)) {
+        return pipeline;
+    }
+    const auto* variant = pipeline_cache.GetRenderPassVariant(*pipeline, formats);
+    if (!variant) {
+        static std::atomic<u32> reported{0};
+        const u32 n = reported.fetch_add(1, std::memory_order_relaxed);
+        if (n < 64 || (n & (n - 1)) == 0) {
+            const auto& want = pipeline->GetRenderPassFormats();
+            LOG_ERROR(Render_Vulkan,
+                      "Mid-range tier: draw #{} skipped, no pipeline matches the bound "
+                      "attachments (pipeline depth {} / {} colours, attachments depth {} / {} "
+                      "colours)",
+                      n, vk::to_string(want.depth), want.num_colors, vk::to_string(formats.depth),
+                      formats.num_colors);
+        }
+    }
+    return variant;
 }
 
 Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_,
@@ -414,6 +467,15 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         return;
     }
     auto state = BeginRendering(pipeline);
+    if (instance.RenderPasses()) {
+        pipeline = RenderPassPipeline(pipeline_cache, pipeline, state);
+        if (!pipeline) {
+            ResetBindings();
+            RetireIsolatedReadConstSnapshots();
+            DrawDiagnostic::Result(DrawDiagnostic::Outcome::PipelineNull);
+            return;
+        }
+    }
 
     buffer_cache.BindVertexBuffers(*pipeline);
     if (expanded_index_buffer) {
@@ -489,6 +551,15 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         return;
     }
     auto state = BeginRendering(pipeline);
+    if (instance.RenderPasses()) {
+        pipeline = RenderPassPipeline(pipeline_cache, pipeline, state);
+        if (!pipeline) {
+            ResetBindings();
+            RetireIsolatedReadConstSnapshots();
+            DrawDiagnostic::Result(DrawDiagnostic::Outcome::PipelineNull);
+            return;
+        }
+    }
 
     buffer_cache.BindVertexBuffers(*pipeline);
     if (is_indexed) {
@@ -1506,6 +1577,8 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         attachment.image_layout = image->backing->state.layout;
         attachment.clear_value = clear_value.color.uint32;
         attachment.is_clear = is_clear;
+        attachment.format = image_view.format;
+        attachment.samples = image_view.samples;
 
         image->usage.render_target = 1u;
     }
@@ -1581,6 +1654,8 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         attachment.image_view = *image_view.image_view;
         attachment.image_layout = image.backing->state.layout;
         attachment.clear_value = {};
+        attachment.format = image_view.format;
+        attachment.samples = image_view.samples;
 
         if (regs.depth_buffer.DepthValid()) {
             attachment.clear_value[0] = is_depth_clear ? std::bit_cast<u32>(regs.depth_clear) : 0u;

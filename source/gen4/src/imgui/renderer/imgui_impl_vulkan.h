@@ -33,6 +33,10 @@ struct InitInfo {
     // (Optional) Allocation, Logging
     const vk::AllocationCallbacks* allocator{};
     void (*check_vk_result_fn)(vk::Result err);
+
+    // (Optional) Devices without dynamic rendering: returns a render pass compatible with the
+    // one the overlay is drawn in, for a colour attachment of the given format.
+    vk::RenderPass (*get_render_pass)(vk::Format surface_format){};
 };
 
 // Prepare all resources needed for uploading textures

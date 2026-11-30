@@ -12,6 +12,7 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
@@ -34,7 +35,8 @@ GraphicsPipeline::GraphicsPipeline(
     vk::PipelineCache pipeline_cache, std::span<const Shader::Info*, MaxShaderStages> infos,
     std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader_,
-    std::span<const vk::ShaderModule> modules, SerializationSupport& sdata, bool preloading)
+    std::span<const vk::ShaderModule> modules, SerializationSupport& sdata, bool preloading,
+    const RenderPassFormats* render_pass_override)
     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache}, key{key_},
       fetch_shader{std::move(fetch_shader_)} {
     const vk::Device device = instance.GetDevice();
@@ -297,6 +299,40 @@ GraphicsPipeline::GraphicsPipeline(
                                        : vk::Format::eUndefined,
     };
 
+    // Mid-range tier: without dynamic rendering the pipeline is created against a render pass
+    // compatible with the one the scheduler opens for these attachments (same formats and
+    // sample counts, trailing unused colour slots dropped on both sides). The formats derived
+    // from the key are a prediction: the pass uses the formats of the bound views, which the
+    // texture cache may resolve differently (for example a depth image that also carries a
+    // stencil aspect the key leaves out, or a different fallback for an unsupported format).
+    // The rasterizer checks every draw against GetRenderPassFormats() and, on a mismatch,
+    // creates a variant of this pipeline with `render_pass_override` set to the actual formats.
+    vk::RenderPass render_pass{};
+    u32 num_blend_attachments = key.num_color_attachments;
+    if (auto* const render_passes = instance.RenderPasses()) {
+        RenderPassFormats formats{};
+        if (render_pass_override) {
+            formats = *render_pass_override;
+        } else {
+            formats.num_colors = std::min<u32>(key.num_color_attachments, formats.colors.size());
+            for (u32 i = 0; i < formats.num_colors; ++i) {
+                formats.colors[i] = color_formats[i];
+                formats.color_samples[i] = color_samples[i];
+            }
+            const bool has_depth_stencil =
+                pipeline_rendering_ci.depthAttachmentFormat != vk::Format::eUndefined ||
+                pipeline_rendering_ci.stencilAttachmentFormat != vk::Format::eUndefined;
+            formats.depth = has_depth_stencil ? depth_format : vk::Format::eUndefined;
+            formats.depth_samples = mixed_samples.depthStencilAttachmentSamples;
+        }
+        render_pass_formats = RenderPassCache::Canonical(formats);
+        // The blend state covers exactly the subpass's colour attachments. Slots past the key's
+        // colour count (possible only with an override) keep the default state: no blending,
+        // empty write mask.
+        num_blend_attachments = render_pass_formats.num_colors;
+        render_pass = render_passes->GetCompatible(render_pass_formats);
+    }
+
     std::array<vk::PipelineColorBlendAttachmentState, AmdGpu::NUM_COLOR_BUFFERS> attachments;
     for (u32 i = 0; i < key.num_color_attachments; i++) {
         const auto& control = key.blend_controls[i];
@@ -369,7 +405,7 @@ GraphicsPipeline::GraphicsPipeline(
         .logicOpEnable =
             instance.IsLogicOpSupported() && key.logic_op != AmdGpu::ColorControl::LogicOp::Copy,
         .logicOp = LiverpoolToVK::LogicOp(key.logic_op),
-        .attachmentCount = key.num_color_attachments,
+        .attachmentCount = num_blend_attachments,
         .pAttachments = attachments.data(),
         .blendConstants = std::array{1.0f, 1.0f, 1.0f, 1.0f},
     };
@@ -379,7 +415,7 @@ GraphicsPipeline::GraphicsPipeline(
     constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {};
 
     const vk::GraphicsPipelineCreateInfo pipeline_info = {
-        .pNext = &pipeline_rendering_ci,
+        .pNext = render_pass ? nullptr : &pipeline_rendering_ci,
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),
         .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,
@@ -393,6 +429,8 @@ GraphicsPipeline::GraphicsPipeline(
         .pColorBlendState = &color_blending,
         .pDynamicState = &dynamic_info,
         .layout = *pipeline_layout,
+        .renderPass = render_pass,
+        .subpass = 0,
     };
 
     auto [pipeline_result, pipe] =
