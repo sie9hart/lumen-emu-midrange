@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "lumen/session.h"
+
+#include <cstdlib>
 #include "mobileVideoMode.h"
 #include "lumen/succi_benchmark.h"
 #include "lumen/fex_profile.h"
@@ -48,6 +50,18 @@ int RunSession(const SessionOptions& options, const std::function<void(bool, int
 #endif
 #ifdef LUMEN_GEN4_DIRECT_FEX
     settings->SetLogSync(false);
+#endif
+#if defined(__ANDROID__)
+    // Bring-up on new devices: LUMEN_LOG_FILTER (e.g. "*:Info") and LUMEN_LOG_SYNC=1 override the
+    // release defaults, so the lines before a crash are not lost.
+    if (const char* filter = std::getenv("LUMEN_LOG_FILTER"); filter && filter[0]) {
+        settings->SetLogFilter(filter);
+    }
+    if (const char* sync = std::getenv("LUMEN_LOG_SYNC"); sync && sync[0] == '1') {
+        settings->SetLogSync(true);
+    }
+#endif
+#ifdef LUMEN_GEN4_DIRECT_FEX
     settings->SetCopyGpuBuffers(true);
     settings->SetPipelineCacheEnabled(true);
 #endif

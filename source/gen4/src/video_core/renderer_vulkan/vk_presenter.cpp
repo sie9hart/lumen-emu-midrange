@@ -24,6 +24,7 @@
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/mobile_render_target.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
+#include "video_core/renderer_vulkan/vk_device_profile.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/texture_cache/image.h"
@@ -799,8 +800,14 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     fsr_settings.rcas_attenuation =
         static_cast<float>(EmulatorSettings.GetRcasAttenuation() / 1000.f);
 
-    fsr_pass.Create(instance, draw_scheduler.GetMasterSemaphore(), device,
-                    instance.GetAllocator(), num_images);
+    // Mid-range tier: the FSR shader needs 16-bit float/int types, which these drivers lack
+    // (their compiler aborts on it). FSR stays off there and its pipelines are never built.
+    if (UsingMidRangeTier()) {
+        fsr_settings.enable = false;
+    } else {
+        fsr_pass.Create(instance, draw_scheduler.GetMasterSemaphore(), device,
+                        instance.GetAllocator(), num_images);
+    }
     pp_pass.Create(instance, draw_scheduler.GetMasterSemaphore(), frame_format);
 
     ImGui::Layer::AddLayer(Common::Singleton<Core::Devtools::Layer>::Instance());

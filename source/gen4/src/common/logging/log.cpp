@@ -279,6 +279,12 @@ void UpdateSinks() {
     auto critical_sink = std::make_shared<spdlog::sinks::android_sink_mt>("LumenGen4");
     critical_sink->set_pattern("%v");
     critical_sink->set_level(spdlog::level::critical);
+    // LUMEN_LOGCAT_LEVEL (trace, debug, info, warning, error) mirrors more lines to logcat.
+    if (const char* level = std::getenv("LUMEN_LOGCAT_LEVEL"); level && level[0]) {
+        const std::string_view name{level};
+        critical_sink->set_level(name == "warning" ? spdlog::level::warn
+                                                   : spdlog::level::from_str(std::string{name}));
+    }
 #endif
 
     for (auto& [name, logger] : ALL_LOGGERS) {
