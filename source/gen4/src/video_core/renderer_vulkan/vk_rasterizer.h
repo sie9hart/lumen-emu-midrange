@@ -115,6 +115,8 @@ private:
     void BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                      Shader::PushData& push_data);
     void BindImageTable(const Shader::Info& stage, const Shader::ImageResource& image_desc);
+    /// Whether the device can filter the view a texture binds linearly.
+    bool IsLinearFilterSupported(const Shader::ImageResource& desc, const AmdGpu::Image& tsharp);
     void BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                       std::span<const vk::Sampler> samplers, VideoCore::ImageId depth_target);
     bool BindResources(const Pipeline* pipeline);
@@ -164,6 +166,14 @@ private:
     boost::container::small_vector<u32, 4> depth_sample_descriptors;
     vk::ImageAspectFlags depth_sample_aspects;
     bool depth_sample_conflict{};
+    /// SAMPLED_IMAGE_FILTER_LINEAR per guest data/number format pair, filled on first use.
+    enum : u8 {
+        LinearFilterKnown = 1 << 0,
+        LinearFilterColor = 1 << 1,
+        LinearFilterDepth = 1 << 2,
+        LinearFilterDepthTwin = 1 << 3,
+    };
+    std::array<u8, 64 * 16> linear_filter_formats{};
 
     u32 set_write_index{};
     Pipeline::DescriptorWrites set_writes;

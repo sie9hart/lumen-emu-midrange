@@ -860,6 +860,9 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
                                 [&](const auto& sharp, bool is_compare, auto mip_mode) {
                                     return texture_cache.GetSampler(sharp, liverpool->regs.ta_bc_base,
                                                                     is_compare, mip_mode);
+                                },
+                                [&](const auto& desc, const auto& tsharp) {
+                                    return IsLinearFilterSupported(desc, tsharp);
                                 })) {
         // PrepareRenderState may already have marked graphics attachments as bound.
         ResetBindings();
@@ -1337,6 +1340,70 @@ void Rasterizer::RetireIsolatedReadConstSnapshots() {
     }
     scheduler.Finish();
     isolated_readconst_buffers.clear();
+}
+
+bool Rasterizer::IsLinearFilterSupported(const Shader::ImageResource& desc,
+                                         const AmdGpu::Image& tsharp) {
+    const auto data_fmt = tsharp.GetDataFmt();
+    const auto num_fmt = tsharp.GetNumberFmt();
+    const auto key = (static_cast<size_t>(data_fmt) << 4) | static_cast<size_t>(num_fmt);
+    if (tsharp.Address() == 0 || data_fmt == AmdGpu::DataFormat::FormatInvalid ||
+        key >= linear_filter_formats.size()) {
+        // Not bound as a texture: a null view or a skipped draw.
+        return true;
+    }
+    u8& known = linear_filter_formats[key];
+    if (known == 0) {
+        known = LinearFilterKnown;
+        if (!LiverpoolToVK::IsSurfaceFormatSupported(data_fmt, num_fmt)) {
+            known |= LinearFilterColor | LinearFilterDepth;
+        } else {
+            const auto format = instance.GetSupportedFormat(
+                LiverpoolToVK::SurfaceFormat(data_fmt, num_fmt),
+                vk::FormatFeatureFlagBits2::eSampledImage);
+            const auto filterable = [this](vk::Format view_format) {
+                return instance.IsFormatSupported(
+                    view_format, vk::FormatFeatureFlagBits2::eSampledImageFilterLinear);
+            };
+            if (filterable(format)) {
+                known |= LinearFilterColor;
+            }
+            // R32/R16 reads of a depth image use a view in its depth format.
+            switch (format) {
+            case vk::Format::eR32Sfloat:
+            case vk::Format::eR32Uint:
+            case vk::Format::eR16Unorm:
+                known |= LinearFilterDepthTwin;
+                if (filterable(LiverpoolToVK::PromoteFormatToDepth(format))) {
+                    known |= LinearFilterDepth;
+                }
+                break;
+            default:
+                break;
+            }
+        }
+    }
+    const bool color_ok = (known & LinearFilterColor) != 0;
+    const bool depth_ok = (known & LinearFilterDepth) != 0;
+    if (!(known & LinearFilterDepthTwin)) {
+        return color_ok;
+    }
+    // A depth-declared resource is always viewed in the depth format.
+    if (desc.is_depth) {
+        return depth_ok;
+    }
+    if (color_ok == depth_ok) {
+        return color_ok;
+    }
+    // A plain read sees the depth format only when it lands on a depth image.
+    bool depth_backed = false;
+    texture_cache.ForEachImageInRegion(
+        tsharp.Address(), 1, [&](VideoCore::ImageId, VideoCore::Image& image) {
+            depth_backed = image.info.guest_address == tsharp.Address() &&
+                           (image.aspect_mask & vk::ImageAspectFlagBits::eDepth);
+            return depth_backed;
+        });
+    return depth_backed ? depth_ok : color_ok;
 }
 
 void Rasterizer::BindImageTable(const Shader::Info& stage,

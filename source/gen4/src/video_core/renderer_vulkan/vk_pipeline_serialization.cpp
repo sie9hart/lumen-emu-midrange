@@ -20,7 +20,9 @@ namespace Serialization {
 // Old buffer ownership could compile stale code while retaining its metadata
 // hash. Resource specialization alone cannot reject those persisted modules.
 static constexpr u32 ShaderBinaryVersion = 11u;
-static constexpr u32 ShaderMetaVersion = 14u;
+static constexpr u32 ShaderMetaVersion = 15u;
+static constexpr u32 SamplerImagesVersion = 15u;
+static constexpr u32 SamplerUsageVersion = 14u;
 static constexpr u32 ReducedColorPassVersion = 13u;
 static constexpr u32 OldestShaderMetaVersion = 12u;
 static constexpr u32 PipelineKeyVersion = 3u;
@@ -133,11 +135,15 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
     meta.Read(perm_idx);
 
     spec.Deserialize(ar);
-    const bool has_sampler_usage = meta_version >= Serialization::ShaderMetaVersion;
-    if (!info.Deserialize(ar, has_sampler_usage)) return false;
+    const bool has_sampler_usage = meta_version >= Serialization::SamplerUsageVersion;
+    const bool has_sampler_images = meta_version >= Serialization::SamplerImagesVersion;
+    if (!info.Deserialize(ar, has_sampler_usage, has_sampler_images)) return false;
     // Old sample modules declare every sampler. Their image-only stages can
     // also contain GET_LOD with its SSAMP missing from the resource list.
     if (!has_sampler_usage && (!info.samplers.empty() || !info.images.empty())) return false;
+    // Old metadata lacks the images each sampler reads, which the point-filter fallback for
+    // formats without linear filtering needs. Recompile stages that sample.
+    if (!has_sampler_images && !info.samplers.empty()) return false;
     // Old fragment metadata lacks raster-grid eligibility. Recompile it on
     // demand in 720p mode; other stages and the standard mode can still reuse it.
     if (meta_version < Serialization::ReducedColorPassVersion &&
@@ -474,9 +480,13 @@ void Info::Serialize(Serialization::Archive& ar) const {
         // The database stores the original binary even when an external patch is active.
         info.Write(static_cast<u8>(sampler_usage.empty() || sampler_usage[slot]));
     }
+    for (size_t slot = 0; slot < samplers.size(); ++slot) {
+        info.Write(slot < sampler_images.size() ? sampler_images[slot] : u64{0});
+    }
 }
 
-bool Info::Deserialize(Serialization::Archive& ar, bool has_sampler_usage) {
+bool Info::Deserialize(Serialization::Archive& ar, bool has_sampler_usage,
+                       bool has_sampler_images) {
     guest_source_reader = {};
     prepared_source_pages.clear();
     Serialization::Reader info{ar};
@@ -488,6 +498,7 @@ bool Info::Deserialize(Serialization::Archive& ar, bool has_sampler_usage) {
     samplers.clear();
     external_sampler_usage = false;
     sampler_usage.clear();
+    sampler_images.clear();
     fmasks.clear();
     flattened_ud_buf.clear();
     flattened_ud_ignored_source_indices.clear();
@@ -518,6 +529,13 @@ bool Info::Deserialize(Serialization::Archive& ar, bool has_sampler_usage) {
             if (ar.IsEoS()) return false;
             info.Read(used);
             if (used > 1) return false;
+        }
+    }
+    if (has_sampler_images) {
+        sampler_images.resize(samplers.size());
+        for (u64& image_mask : sampler_images) {
+            if (ar.IsEoS()) return false;
+            info.Read(image_mask);
         }
     }
     return std::ranges::all_of(flattened_ud_ignored_source_indices, [&](u16 index) {

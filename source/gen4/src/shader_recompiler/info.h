@@ -48,6 +48,8 @@ struct InfoPersistent {
     SamplerResourceList samplers;
     // Indexed by original resource slot, including holes left by dead samples.
     boost::container::small_vector<u8, NUM_SAMPLERS> sampler_usage;
+    // Per sampler slot, a bit per image resource index the shader samples with it.
+    boost::container::small_vector<u64, NUM_SAMPLERS> sampler_images;
     FMaskResourceList fmasks;
 
     struct UserDataMask {
@@ -315,7 +317,8 @@ struct Info : InfoPersistent {
     }
 
     void Serialize(Serialization::Archive& ar) const;
-    bool Deserialize(Serialization::Archive& ar, bool has_sampler_usage = true);
+    bool Deserialize(Serialization::Archive& ar, bool has_sampler_usage = true,
+                     bool has_sampler_images = true);
 };
 DECLARE_ENUM_FLAG_OPERATORS(Info::ReadConstType);
 

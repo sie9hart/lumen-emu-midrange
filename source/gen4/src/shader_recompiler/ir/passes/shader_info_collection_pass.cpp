@@ -109,11 +109,16 @@ void Visit(Info& info, const IR::Inst& inst) {
     case IR::Opcode::ImageSampleDrefImplicitLod:
     case IR::Opcode::ImageSampleDrefExplicitLod:
     case IR::Opcode::ImageGradient:
-    case IR::Opcode::ImageQueryLod:
+    case IR::Opcode::ImageQueryLod: {
         // Queries load the sampler encoded in the handle just like regular samples.
-        info.sampler_usage.at(inst.Arg(0).U32() >> 16) = 1;
+        const u32 handle = inst.Arg(0).U32();
+        info.sampler_usage.at(handle >> 16) = 1;
+        if ((handle & 0xFFFF) < 64) {
+            info.sampler_images.at(handle >> 16) |= u64{1} << (handle & 0xFFFF);
+        }
         info.has_image_query |= inst.GetOpcode() == IR::Opcode::ImageQueryLod;
         break;
+    }
     case IR::Opcode::ImageQueryDimensions:
         info.has_image_query = true;
         break;
@@ -174,6 +179,7 @@ void Visit(Info& info, const IR::Inst& inst) {
 void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
     Info& info = program.info;
     info.sampler_usage.assign(info.samplers.size(), 0);
+    info.sampler_images.assign(info.samplers.size(), 0);
     for (IR::Block* const block : program.post_order_blocks) {
         for (IR::Inst& inst : block->Instructions()) {
             Visit(info, inst);
