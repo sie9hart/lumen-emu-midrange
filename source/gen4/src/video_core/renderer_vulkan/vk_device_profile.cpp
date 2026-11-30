@@ -81,6 +81,8 @@ void AliasCoreEntryPoints() {
     fill(dispatch.vkCmdSetCullMode, dispatch.vkCmdSetCullModeEXT);
     fill(dispatch.vkCmdSetFrontFace, dispatch.vkCmdSetFrontFaceEXT);
     fill(dispatch.vkCmdSetPrimitiveTopology, dispatch.vkCmdSetPrimitiveTopologyEXT);
+    fill(dispatch.vkCmdSetViewportWithCount, dispatch.vkCmdSetViewportWithCountEXT);
+    fill(dispatch.vkCmdSetScissorWithCount, dispatch.vkCmdSetScissorWithCountEXT);
     fill(dispatch.vkCmdSetDepthTestEnable, dispatch.vkCmdSetDepthTestEnableEXT);
     fill(dispatch.vkCmdSetDepthWriteEnable, dispatch.vkCmdSetDepthWriteEnableEXT);
     fill(dispatch.vkCmdSetDepthCompareOp, dispatch.vkCmdSetDepthCompareOpEXT);

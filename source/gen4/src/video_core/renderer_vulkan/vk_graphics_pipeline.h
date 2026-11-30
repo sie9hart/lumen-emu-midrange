@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <boost/container/static_vector.hpp>
 #include <xxhash.h>
 
@@ -10,6 +11,7 @@
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_depth.h"
 #include "video_core/amdgpu/regs_primitive.h"
+#include "video_core/renderer_vulkan/vk_device_profile.h"
 #include "video_core/renderer_vulkan/vk_pipeline_common.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 
@@ -57,6 +59,39 @@ struct GraphicsPipelineKey {
         u32 depth_clip_enable : 1;
         u32 lower_rect_quad : 1;
     };
+    /// Mid-range tier: the state that VK_EXT_extended_dynamic_state(2) sets per draw, baked into
+    /// the pipeline when the driver lacks the extension (see vk_baked_state.h). Filled by
+    /// PipelineCache::RefreshGraphicsKey from the same registers as
+    /// Rasterizer::UpdateDepthStencilState/UpdatePrimitiveState; keep the two in step.
+    /// It is the last member and stays zero on other devices, where the hash and the on-disk key
+    /// cover only the members above it (BaseSize), so their keys and caches are unchanged.
+    struct alignas(8) BakedState {
+        /// Vertex binding strides, by binding. One vertex shader can draw meshes of different
+        /// strides; with static strides, a pipeline built for one stride would read the other
+        /// meshes' vertices with it.
+        std::array<u16, MaxVertexBufferCount> vertex_strides;
+        // Without VK_EXT_extended_dynamic_state.
+        u32 depth_test_enable : 1;
+        u32 depth_write_enable : 1;
+        u32 depth_compare_op : 3; ///< vk::CompareOp
+        u32 depth_bounds_test_enable : 1;
+        u32 stencil_test_enable : 1;
+        u32 cull_mode : 2;  ///< vk::CullModeFlagBits
+        u32 front_face : 1; ///< vk::FrontFace
+        // Without VK_EXT_extended_dynamic_state2.
+        u32 depth_bias_enable : 1;
+        u32 rasterizer_discard_enable : 1;
+        u32 primitive_restart_enable : 1;
+        // Stencil operations (vk::StencilOp, vk::CompareOp), without extended dynamic state.
+        u32 front_fail_op : 3;
+        u32 front_pass_op : 3;
+        u32 front_depth_fail_op : 3;
+        u32 front_compare_op : 3;
+        u32 back_fail_op : 3;
+        u32 back_pass_op : 3;
+        u32 back_depth_fail_op : 3;
+        u32 back_compare_op : 3;
+    } baked;
 
     GraphicsPipelineKey() {
         std::memset(this, 0, sizeof(*this));
@@ -66,9 +101,28 @@ struct GraphicsPipelineKey {
         return std::memcmp(this, &key, sizeof(key)) == 0;
     }
 
+    /// Size of the key without the baked state, which is its size before the mid-range tier.
+    static constexpr size_t BaseSize() noexcept;
+
+    /// Bytes that identify the key: all of it on the mid-range tier, BaseSize() elsewhere.
+    size_t IdentitySize() const noexcept;
+
     void Serialize(Serialization::Archive& ar) const;
     bool Deserialize(Serialization::Archive& ar);
 };
+
+constexpr size_t GraphicsPipelineKey::BaseSize() noexcept {
+    return offsetof(GraphicsPipelineKey, baked);
+}
+
+// The baked state must start where the key used to end, with nothing after it.
+static_assert(GraphicsPipelineKey::BaseSize() % alignof(GraphicsPipelineKey) == 0);
+static_assert(sizeof(GraphicsPipelineKey) ==
+              GraphicsPipelineKey::BaseSize() + sizeof(GraphicsPipelineKey::BakedState));
+
+inline size_t GraphicsPipelineKey::IdentitySize() const noexcept {
+    return UsingMidRangeTier() ? sizeof(*this) : BaseSize();
+}
 
 class GraphicsPipeline : public Pipeline {
 public:
@@ -131,6 +185,6 @@ private:
 template <>
 struct std::hash<Vulkan::GraphicsPipelineKey> {
     std::size_t operator()(const Vulkan::GraphicsPipelineKey& key) const noexcept {
-        return XXH3_64bits(&key, sizeof(key));
+        return XXH3_64bits(&key, key.IdentitySize());
     }
 };

@@ -23,6 +23,7 @@
 #include "video_core/renderer_vulkan/legacy_vertex_attributes.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/primitive_expansion.h"
+#include "video_core/renderer_vulkan/vk_baked_state.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -115,6 +116,88 @@ static bool CanExpandAutomaticQuads(const AmdGpu::Regs& regs, bool automatic_dir
         }
     }
     return true;
+}
+
+/// Mid-range tier: fills GraphicsPipelineKey::baked with the state extended dynamic state would
+/// set per draw. Mirrors Rasterizer::UpdateDepthStencilState/UpdatePrimitiveState; keep the two
+/// in step. Leaves the key untouched on a device with the extensions.
+static void BakeDynamicState(const AmdGpu::Regs& regs, const Instance& instance,
+                             GraphicsPipelineKey& key) {
+    auto& baked = key.baked;
+    // Without the attachment a test has no effect, so it stays off and adds no pipeline variant.
+    const bool has_depth = key.z_format != AmdGpu::DepthBuffer::ZFormat::Invalid;
+    const bool has_stencil = key.stencil_format != AmdGpu::DepthBuffer::StencilFormat::Invalid;
+    if (BakesExtendedDynamicState()) {
+        const auto& depth = regs.depth_control;
+        const bool depth_test = has_depth && depth.depth_enable && regs.depth_buffer.DepthValid();
+        baked.depth_test_enable = depth_test;
+        if (depth_test) {
+            baked.depth_write_enable =
+                depth.depth_write_enable && !regs.depth_render_control.depth_clear_enable;
+            baked.depth_compare_op = static_cast<u32>(LiverpoolToVK::CompareOp(depth.depth_func));
+        }
+        baked.depth_bounds_test_enable =
+            has_depth && instance.IsDepthBoundsSupported() && depth.depth_bounds_enable;
+
+        const bool stencil_test =
+            has_stencil && depth.stencil_enable && regs.depth_buffer.StencilValid();
+        baked.stencil_test_enable = stencil_test;
+        if (stencil_test) {
+            const auto& stencil = regs.stencil_control;
+            baked.front_fail_op =
+                static_cast<u32>(LiverpoolToVK::StencilOp(stencil.stencil_fail_front));
+            baked.front_pass_op =
+                static_cast<u32>(LiverpoolToVK::StencilOp(stencil.stencil_zpass_front));
+            baked.front_depth_fail_op =
+                static_cast<u32>(LiverpoolToVK::StencilOp(stencil.stencil_zfail_front));
+            baked.front_compare_op =
+                static_cast<u32>(LiverpoolToVK::CompareOp(depth.stencil_ref_func));
+            if (depth.backface_enable) {
+                baked.back_fail_op =
+                    static_cast<u32>(LiverpoolToVK::StencilOp(stencil.stencil_fail_back));
+                baked.back_pass_op =
+                    static_cast<u32>(LiverpoolToVK::StencilOp(stencil.stencil_zpass_back));
+                baked.back_depth_fail_op =
+                    static_cast<u32>(LiverpoolToVK::StencilOp(stencil.stencil_zfail_back));
+                baked.back_compare_op =
+                    static_cast<u32>(LiverpoolToVK::CompareOp(depth.stencil_bf_func));
+            } else {
+                baked.back_fail_op = baked.front_fail_op;
+                baked.back_pass_op = baked.front_pass_op;
+                baked.back_depth_fail_op = baked.front_depth_fail_op;
+                baked.back_compare_op = baked.front_compare_op;
+            }
+        }
+
+        const vk::CullModeFlags cull_mode =
+            LiverpoolToVK::IsPrimitiveCulled(regs.primitive_type)
+                ? LiverpoolToVK::CullMode(regs.polygon_control.CullingMode())
+                : vk::CullModeFlagBits::eNone;
+        baked.cull_mode = static_cast<u32>(static_cast<VkCullModeFlags>(cull_mode));
+        baked.front_face =
+            static_cast<u32>(LiverpoolToVK::FrontFace(regs.polygon_control.front_face));
+    }
+    if (BakesExtendedDynamicState2()) {
+        baked.depth_bias_enable = has_depth && regs.polygon_control.NeedsBias();
+        baked.rasterizer_discard_enable = regs.clipper_control.dx_rasterization_kill;
+        if (!key.lower_rect_quad && (regs.enable_primitive_restart & 1) != 0) {
+            // Rect/quad lowering draws complete triangles and never restarts.
+            const auto prim_type = regs.primitive_type;
+            const auto topology = LiverpoolToVK::PrimitiveType(prim_type);
+            const bool is_list = topology == vk::PrimitiveTopology::ePointList ||
+                                 topology == vk::PrimitiveTopology::eLineList ||
+                                 topology == vk::PrimitiveTopology::eTriangleList ||
+                                 topology == vk::PrimitiveTopology::eLineListWithAdjacency ||
+                                 topology == vk::PrimitiveTopology::eTriangleListWithAdjacency;
+            // Quad and rect lists are emulated using tessellation.
+            const bool is_patch_list = prim_type == AmdGpu::PrimitiveType::PatchPrimitive ||
+                                       prim_type == AmdGpu::PrimitiveType::QuadList ||
+                                       prim_type == AmdGpu::PrimitiveType::RectList;
+            baked.primitive_restart_enable =
+                (instance.IsListRestartSupported() || !is_list) &&
+                (instance.IsPatchListRestartSupported() || !is_patch_list);
+        }
+    }
 }
 
 const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalStage l_stage) {
@@ -612,6 +695,7 @@ bool PipelineCache::RefreshGraphicsKey(bool automatic_direct_draw) {
         }
     }
 
+    BakeDynamicState(regs, instance, key);
     return true;
 }
 
@@ -782,7 +866,9 @@ bool PipelineCache::RefreshGraphicsStages() {
     const auto* vs_info = infos[static_cast<u32>(Shader::LogicalStage::Vertex)];
     if (vs_info && fetch_shader && !instance.IsVertexInputDynamicState()) {
         // Without vertex input dynamic state, the pipeline needs to specialize on format.
-        // Stride will still be handled outside the pipeline using dynamic state.
+        // Stride will still be handled outside the pipeline using dynamic state, except on the
+        // mid-range tier without extended dynamic state, where it is part of the key too.
+        const bool bake_strides = BakesExtendedDynamicState();
         u32 vertex_binding = 0;
         for (const auto& attrib : fetch_shader->attributes) {
             ASSERT(attrib.semantic < Shader::IR::NumParams);
@@ -793,6 +879,9 @@ bool PipelineCache::RefreshGraphicsStages() {
             ASSERT_MSG(vertex_binding < MaxVertexBufferCount,
                        "Vertex attribute binding count exceeded limit: {} >= {}", vertex_binding,
                        MaxVertexBufferCount);
+            if (bake_strides) {
+                key.baked.vertex_strides[vertex_binding] = static_cast<u16>(buffer.GetStride());
+            }
             key.vertex_buffer_formats[vertex_binding++] =
                 Vulkan::LiverpoolToVK::SurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt());
         }
