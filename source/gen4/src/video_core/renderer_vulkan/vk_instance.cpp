@@ -23,6 +23,7 @@
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_startup_error.h"
+#include "video_core/texture_cache/bc_formats.h"
 
 #include <vk_mem_alloc.h>
 
@@ -1406,8 +1407,27 @@ bool Instance::IsFormatSupported(const vk::Format format,
     return (GetFormatFeatureFlags(format) & flags) == flags;
 }
 
+bool Instance::NeedsBcDecode(const vk::Format format) const {
+    if (!VideoCore::BcFormats::IsBc(format)) {
+        return false;
+    }
+    static const int forced = [] {
+        const char* value = std::getenv("LUMEN_BC_DECODE");
+        return value ? (value[0] == '1' ? 1 : 0) : -1;
+    }();
+    if (forced >= 0) {
+        return forced == 1;
+    }
+    return !IsFormatSupported(format, vk::FormatFeatureFlagBits2::eSampledImage);
+}
+
 vk::Format Instance::GetSupportedFormat(const vk::Format format,
                                         const vk::FormatFeatureFlags2 flags) const {
+    // BCn without sampling support: images and views use the uncompressed twin the texture cache
+    // decodes into (texture_cache/bc_decoder.cpp).
+    if (NeedsBcDecode(format)) [[unlikely]] {
+        return VideoCore::BcFormats::DecodedFormat(format);
+    }
     if (!IsFormatSupported(format, flags)) [[unlikely]] {
         switch (format) {
         case vk::Format::eD16UnormS8Uint:

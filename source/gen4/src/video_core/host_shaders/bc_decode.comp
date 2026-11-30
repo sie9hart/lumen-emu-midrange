@@ -1,0 +1,198 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// BCn block decode into an uncompressed storage image, for devices that cannot sample BC formats
+// (no textureCompressionBC, as on the PowerVR B-Series). One invocation decodes one 4x4 block of
+// linear (already detiled) block data. BcDecoder compiles this file followed by
+// bc_decode_bc7.glsl, bc_decode_bc6.glsl and bc_decode_bc6_modes.glsl, with these defines:
+//   BC_MODE   1, 2, 3, 4, 5, 6 (BC6H), 7
+//   IS_SIGNED 0/1 for BC4/BC5 (snorm) and BC6H (SF16 / UF16)
+//   IS_3D     0: image2DArray, 1: image3D
+//   OUT_FMT   storage format qualifier matching the view (rgba8, r8, r8_snorm, rg8, rg8_snorm,
+//             rgba16f)
+// BC1-5 follow bcdec by Sergii Kudlai (MIT / Unlicense). BC6H is adapted from Granite (MIT, see
+// bc_decode_bc6.glsl). The decoders use plain shifts rather than bitfieldExtract and friends:
+// some forms of those miscompiled on the PowerVR B-Series shader compiler.
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Blocks {
+    uint data[];
+} blocks;
+
+#if IS_3D
+layout(OUT_FMT, set = 0, binding = 1) uniform writeonly image3D out_image;
+#else
+layout(OUT_FMT, set = 0, binding = 1) uniform writeonly image2DArray out_image;
+#endif
+
+layout(push_constant) uniform Params {
+    uint src_offset;   // first block of this mip in `blocks.data`, in uints
+    uint pitch_blocks; // blocks per source row
+    uint slice_blocks; // blocks per source layer / depth slice
+    uint width_blocks; // blocks decoded per row
+    uint height_blocks;
+    uint width;        // texels written (mip extent)
+    uint height;
+    uint slice_base;   // first depth slice written (3D); 0 for arrays (the view starts there)
+} params;
+
+#if BC_MODE == 1 || BC_MODE == 4
+#define BLOCK_UINTS 2
+#else
+#define BLOCK_UINTS 4
+#endif
+
+// 3-bit index of texel `t` from the 48 index bits that start at bit 16 of the 64-bit block
+// (lo, hi): BC3 alpha, BC4 and BC5 channels.
+uint index3(uint lo, uint hi, uint t) {
+    const uint p = 16u + 3u * t;
+    uint v;
+    if (p < 32u) {
+        v = lo >> p;
+        if (p > 29u) {
+            v |= hi << (32u - p);
+        }
+    } else {
+        v = hi >> (p - 32u);
+    }
+    return v & 7u;
+}
+
+// BC1 colour palette from the two 565 endpoints packed in `c01` (c0 low, c1 high).
+void color_palette(uint c01, bool only_opaque, out uvec4 pal[4]) {
+    const uint c0 = c01 & 0xFFFFu;
+    const uint c1 = c01 >> 16u;
+    const uint r0 = (c0 >> 11u) & 0x1Fu, g0 = (c0 >> 5u) & 0x3Fu, b0 = c0 & 0x1Fu;
+    const uint r1 = (c1 >> 11u) & 0x1Fu, g1 = (c1 >> 5u) & 0x3Fu, b1 = c1 & 0x1Fu;
+    pal[0] = uvec4((r0 * 527u + 23u) >> 6u, (g0 * 259u + 33u) >> 6u, (b0 * 527u + 23u) >> 6u, 255u);
+    pal[1] = uvec4((r1 * 527u + 23u) >> 6u, (g1 * 259u + 33u) >> 6u, (b1 * 527u + 23u) >> 6u, 255u);
+    if (c0 > c1 || only_opaque) {
+        pal[2] = uvec4(((2u * r0 + r1) * 351u + 61u) >> 7u, ((2u * g0 + g1) * 2763u + 1039u) >> 11u,
+                       ((2u * b0 + b1) * 351u + 61u) >> 7u, 255u);
+        pal[3] = uvec4(((r0 + 2u * r1) * 351u + 61u) >> 7u, ((g0 + 2u * g1) * 2763u + 1039u) >> 11u,
+                       ((b0 + 2u * b1) * 351u + 61u) >> 7u, 255u);
+    } else {
+        pal[2] = uvec4(((r0 + r1) * 1053u + 125u) >> 8u, ((g0 + g1) * 4145u + 1019u) >> 11u,
+                       ((b0 + b1) * 1053u + 125u) >> 8u, 255u);
+        pal[3] = uvec4(0u);
+    }
+}
+
+// BC4 palette (also BC3 alpha, BC5 channels). Unsigned: 0..255. Signed: -127..127.
+void channel_palette(uint lo, bool is_signed, out int pal[8]) {
+    int a0, a1;
+    if (is_signed) {
+        a0 = max(int(lo << 24u) >> 24, -127);
+        a1 = max(int(lo << 16u) >> 24, -127);
+    } else {
+        a0 = int(lo & 0xFFu);
+        a1 = int((lo >> 8u) & 0xFFu);
+    }
+    pal[0] = a0;
+    pal[1] = a1;
+    if (a0 > a1) {
+        pal[2] = (6 * a0 + a1) / 7;
+        pal[3] = (5 * a0 + 2 * a1) / 7;
+        pal[4] = (4 * a0 + 3 * a1) / 7;
+        pal[5] = (3 * a0 + 4 * a1) / 7;
+        pal[6] = (2 * a0 + 5 * a1) / 7;
+        pal[7] = (a0 + 6 * a1) / 7;
+    } else {
+        pal[2] = (4 * a0 + a1) / 5;
+        pal[3] = (3 * a0 + 2 * a1) / 5;
+        pal[4] = (2 * a0 + 3 * a1) / 5;
+        pal[5] = (a0 + 4 * a1) / 5;
+        pal[6] = is_signed ? -127 : 0;
+        pal[7] = is_signed ? 127 : 255;
+    }
+}
+
+float channel_float(int v, bool is_signed) {
+    return is_signed ? float(v) / 127.0 : float(v) / 255.0;
+}
+
+// Defined in the pieces appended after this file.
+#if BC_MODE == 7
+void decode_bc7(uint w0, uint w1, uint w2, uint w3, out vec4 texels[16]);
+#elif BC_MODE == 6
+uvec3 bc6_decode_texel(uvec4 p, int t);
+#endif
+
+void main() {
+    const uvec3 id = gl_GlobalInvocationID;
+    if (id.x >= params.width_blocks || id.y >= params.height_blocks) {
+        return;
+    }
+    const uint base = params.src_offset +
+                      (id.z * params.slice_blocks + id.y * params.pitch_blocks + id.x) *
+                          BLOCK_UINTS;
+    const uint w0 = blocks.data[base];
+    const uint w1 = blocks.data[base + 1u];
+#if BLOCK_UINTS == 4
+    const uint w2 = blocks.data[base + 2u];
+    const uint w3 = blocks.data[base + 3u];
+#endif
+
+    vec4 texels[16];
+#if BC_MODE == 1
+    uvec4 pal[4];
+    color_palette(w0, false, pal);
+    for (uint t = 0u; t < 16u; ++t) {
+        texels[t] = vec4(pal[(w1 >> (2u * t)) & 3u]) / 255.0;
+    }
+#elif BC_MODE == 2
+    uvec4 pal[4];
+    color_palette(w2, true, pal);
+    for (uint t = 0u; t < 16u; ++t) {
+        const uint row = t >> 2u;
+        const uint word = row < 2u ? w0 : w1;
+        const uint alpha = ((word >> ((row & 1u) * 16u + (t & 3u) * 4u)) & 0xFu) * 17u;
+        texels[t] = vec4(vec3(pal[(w3 >> (2u * t)) & 3u].rgb), float(alpha)) / 255.0;
+    }
+#elif BC_MODE == 3
+    uvec4 pal[4];
+    int apal[8];
+    color_palette(w2, true, pal);
+    channel_palette(w0, false, apal);
+    for (uint t = 0u; t < 16u; ++t) {
+        texels[t] = vec4(vec3(pal[(w3 >> (2u * t)) & 3u].rgb) / 255.0,
+                         float(apal[index3(w0, w1, t)]) / 255.0);
+    }
+#elif BC_MODE == 4
+    int pal[8];
+    channel_palette(w0, IS_SIGNED != 0, pal);
+    for (uint t = 0u; t < 16u; ++t) {
+        texels[t] = vec4(channel_float(pal[index3(w0, w1, t)], IS_SIGNED != 0), 0.0, 0.0, 1.0);
+    }
+#elif BC_MODE == 5
+    int rpal[8];
+    int gpal[8];
+    channel_palette(w0, IS_SIGNED != 0, rpal);
+    channel_palette(w2, IS_SIGNED != 0, gpal);
+    for (uint t = 0u; t < 16u; ++t) {
+        texels[t] = vec4(channel_float(rpal[index3(w0, w1, t)], IS_SIGNED != 0),
+                         channel_float(gpal[index3(w2, w3, t)], IS_SIGNED != 0), 0.0, 1.0);
+    }
+#elif BC_MODE == 6
+    const uvec4 payload = uvec4(w0, w1, w2, w3);
+    for (uint t = 0u; t < 16u; ++t) {
+        const uvec3 h = bc6_decode_texel(payload, int(t));
+        texels[t] = vec4(unpackHalf2x16(h.r).x, unpackHalf2x16(h.g).x, unpackHalf2x16(h.b).x, 1.0);
+    }
+#elif BC_MODE == 7
+    decode_bc7(w0, w1, w2, w3, texels);
+#else
+#error "BC_MODE must be 1..7"
+#endif
+
+    for (uint t = 0u; t < 16u; ++t) {
+        const uint x = id.x * 4u + (t & 3u);
+        const uint y = id.y * 4u + (t >> 2u);
+        if (x < params.width && y < params.height) {
+            imageStore(out_image, ivec3(int(x), int(y), int(params.slice_base + id.z)), texels[t]);
+        }
+    }
+}

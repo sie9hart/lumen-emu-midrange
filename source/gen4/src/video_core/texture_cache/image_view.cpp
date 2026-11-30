@@ -6,6 +6,7 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
+#include "video_core/texture_cache/bc_formats.h"
 #include "video_core/texture_cache/image.h"
 #include "video_core/texture_cache/image_view.h"
 
@@ -100,6 +101,17 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
         Vulkan::LiverpoolToVK::IsFormatStencilCompatible(format)) {
         format = image.info.pixel_format;
         aspect = vk::ImageAspectFlagBits::eStencil;
+    }
+    // A BCn image decoded to an uncompressed twin holds texels, not blocks: an uncompressed
+    // block-sized view (e.g. R32G32 over BC1) cannot alias it, and shader stores into it would
+    // not be BC data. View it in its own format, without storage usage.
+    if (instance.NeedsBcDecode(image.info.pixel_format)) [[unlikely]] {
+        if (!BcFormats::IsBc(format)) {
+            LOG_WARNING(Render_Vulkan, "View format {} of decoded BCn image {} replaced",
+                        vk::to_string(format), vk::to_string(image.info.pixel_format));
+            format = image.info.pixel_format;
+        }
+        usage_ci.usage &= ~vk::ImageUsageFlagBits::eStorage;
     }
 
     aspect_mask = aspect;

@@ -550,6 +550,12 @@ public:
     /// Determines if a format is supported for a set of feature flags.
     [[nodiscard]] bool IsFormatSupported(vk::Format format, vk::FormatFeatureFlags2 flags) const;
 
+    /// True when `format` is a BCn format the device cannot sample (no textureCompressionBC, as
+    /// on the PowerVR B-Series). Such images are created in an uncompressed twin format
+    /// (texture_cache/bc_formats.h) and the texture cache decodes the blocks on upload.
+    /// LUMEN_BC_DECODE=1 forces it for every BCn format (A/B tests), LUMEN_BC_DECODE=0 disables.
+    [[nodiscard]] bool NeedsBcDecode(vk::Format format) const;
+
 private:
     /// Creates the logical device opportunistically enabling extensions
     void CreateDevice();

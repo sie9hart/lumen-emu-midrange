@@ -11,6 +11,10 @@ set(SHADER_FILES
     detilers/micro_32bpp.comp
     detilers/micro_64bpp.comp
     detilers/micro_8bpp.comp
+    bc_decode.comp
+    bc_decode_bc6.glsl
+    bc_decode_bc6_modes.glsl
+    bc_decode_bc7.glsl
     color_to_ms_depth.frag
     ms_image_blit.frag
     fault_buffer_process.comp

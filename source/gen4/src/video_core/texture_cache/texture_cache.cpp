@@ -23,6 +23,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/staging_diag.h"
+#include "video_core/texture_cache/bc_formats.h"
 #include "video_core/texture_cache/host_compatibility.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
@@ -167,9 +168,52 @@ void TextureCache::ProcessDownloadImages() {
     download_images.clear();
 }
 
+bool TextureCache::IsBcDecoded(const Image& image) const {
+    return instance.NeedsBcDecode(image.info.pixel_format);
+}
+
+bool TextureCache::CanCopyHostImage(const Image& dst, const Image& src) const {
+    const bool dst_decoded = IsBcDecoded(dst);
+    const bool src_decoded = IsBcDecoded(src);
+    if (!dst_decoded && !src_decoded) {
+        return true;
+    }
+    // Both decoded: same block grid, so the copy is valid when the twins have equal texel sizes.
+    return dst_decoded && src_decoded &&
+           BcFormats::DecodedTexelBytes(dst.info.pixel_format) ==
+               BcFormats::DecodedTexelBytes(src.info.pixel_format);
+}
+
+static void WarnSkippedBcCopy(const char* where, vk::Format dst, vk::Format src) {
+    static u32 skipped_copies{};
+    if (skipped_copies++ < 16) {
+        LOG_WARNING(Render_Vulkan,
+                    "{}: skipping copy {} -> {} (decoded BCn on one side), using guest memory",
+                    where, vk::to_string(src), vk::to_string(dst));
+    }
+}
+
+BcDecoder& TextureCache::GetBcDecoder() {
+    if (!bc_decoder) {
+        bc_decoder = std::make_unique<BcDecoder>(instance, scheduler);
+    }
+    return *bc_decoder;
+}
+
 void TextureCache::DownloadImageMemory(ImageId image_id) {
     Image& image = slot_images[image_id];
     if (False(image.flags & ImageFlagBits::GpuModified)) {
+        return;
+    }
+    if (IsBcDecoded(image)) [[unlikely]] {
+        // The host image holds decoded texels; copying it back would overrun the guest BCn data.
+        static u32 skipped_downloads{};
+        if (skipped_downloads++ < 16) {
+            LOG_WARNING(Render_Vulkan,
+                        "Skipping download of GPU-modified decoded BCn image {} ({}x{})",
+                        vk::to_string(image.info.pixel_format), image.info.size.width,
+                        image.info.size.height);
+        }
         return;
     }
     auto& download_buffer = buffer_cache.GetUtilityBuffer(MemoryUsage::Download);
@@ -482,7 +526,11 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
         // When creating a depth buffer through overlap resolution don't clear it on first use.
         new_image.info.meta_info.htile_clear_mask = 0;
 
-        if (cache_image.info.num_samples == 1 && new_info.num_samples == 1) {
+        if (!CanCopyHostImage(new_image, cache_image)) [[unlikely]] {
+            WarnSkippedBcCopy("Depth overlap", new_image.info.pixel_format,
+                              cache_image.info.pixel_format);
+            new_image.flags |= ImageFlagBits::CpuDirty;
+        } else if (cache_image.info.num_samples == 1 && new_info.num_samples == 1) {
             // Perform depth<->color copy using the intermediate copy buffer.
             if (instance.IsMaintenance8Supported()) {
                 new_image.CopyImage(cache_image);
@@ -782,7 +830,16 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                 // We need to have a larger, already allocated image to copy this one into
                 if (merged_image_id) {
                     auto& merged_image = slot_images[merged_image_id];
-                    merged_image.CopyMip(cache_image, mip, slice);
+                    if (CanCopyHostImage(merged_image, cache_image)) [[likely]] {
+                        merged_image.CopyMip(cache_image, mip, slice);
+                    } else {
+                        // Decoded BCn on one side: texel sizes and extents differ, so re-upload
+                        // the merged image from guest memory instead (GPU-modified mips whose
+                        // guest bytes are unchanged keep their contents, see RefreshImage).
+                        WarnSkippedBcCopy("Overlap merge", merged_image.info.pixel_format,
+                                          cache_image.info.pixel_format);
+                        merged_image.flags |= ImageFlagBits::CpuDirty;
+                    }
                     FreeImage(cache_image_id);
                 }
             }
@@ -807,7 +864,18 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
         publication_trace.tick_after_refresh = scheduler.CurrentTick();
         publication_trace.destination_flags_after_refresh = static_cast<u32>(new_image.flags);
     }
-    new_image.CopyImage(src_image);
+    if (IsBcDecoded(new_image) && !IsBcDecoded(src_image)) [[unlikely]] {
+        // BCn view of an uncompressed image whose texels are blocks: the decoded image holds
+        // texels, so decode the blocks instead of copying them.
+        GetBcDecoder().DecodeFromImage(new_image, src_image);
+    } else if (CanCopyHostImage(new_image, src_image)) [[likely]] {
+        new_image.CopyImage(src_image);
+    } else {
+        // Decoded BCn source into an uncompressed (or differently sized decoded) image: the copy
+        // would be invalid. RefreshImage above already uploaded new_image from guest memory.
+        WarnSkippedBcCopy("Image expand", new_image.info.pixel_format,
+                          src_image.info.pixel_format);
+    }
     ResourcePublicationTrace::EndImageExpansion(publication_trace, src_image, new_image,
                                                scheduler.CurrentTick());
 
@@ -906,6 +974,11 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
     for (const auto id : ImagesStartingAt(address, size, std::views::all)) {
         const auto& image = slot_images[id];
         if (ensure_valid && !image.SafeToDownload()) {
+            continue;
+        }
+        // A decoded BCn image cannot stand in for its guest bytes (buffer sync, image copies
+        // and clears in block units); callers fall back to the memory path, which re-uploads it.
+        if (IsBcDecoded(image)) [[unlikely]] {
             continue;
         }
         if (image.info.guest_size == size) {
@@ -1100,9 +1173,13 @@ void TextureCache::RefreshImage(Image& image) {
 
     scheduler.EndRendering();
 
+    // BCn the device cannot sample: a compute decode replaces the buffer-to-image copy, so the
+    // source is read by a shader even when it is linear, and the chunked upload does not apply.
+    const bool bc_decode = IsBcDecoded(image);
     const auto [in_buffer, in_offset] =
         buffer_cache.ObtainBufferForImage(image.info.guest_address, image.info.guest_size);
-    if (auto barrier = GetImageUploadSourceBarrier(*in_buffer, image.info.props.is_tiled)) {
+    if (auto barrier =
+            GetImageUploadSourceBarrier(*in_buffer, image.info.props.is_tiled || bc_decode)) {
         scheduler.CommandBuffer().pipelineBarrier2(vk::DependencyInfo{
             .dependencyFlags = vk::DependencyFlagBits::eByRegion,
             .bufferMemoryBarrierCount = 1,
@@ -1110,8 +1187,8 @@ void TextureCache::RefreshImage(Image& image) {
         });
     }
 
-    if (tile_manager.TryDetileUpload(image, image_copies, in_buffer->Handle(), in_offset,
-                                     in_buffer->buffer.bda_addr)) {
+    if (!bc_decode && tile_manager.TryDetileUpload(image, image_copies, in_buffer->Handle(),
+                                                   in_offset, in_buffer->buffer.bda_addr)) {
         buffer_cache.NoteDetileSourceUse(in_buffer->Handle(), in_offset, image.info.guest_size,
                                          "detile_upload_chunks");
         return;
@@ -1140,6 +1217,10 @@ void TextureCache::RefreshImage(Image& image) {
         }
     }
 
+    if (bc_decode) [[unlikely]] {
+        GetBcDecoder().Decode(image, buffer, image_copies);
+        return;
+    }
     image.Upload(image_copies, buffer, offset);
 }
 

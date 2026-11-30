@@ -1017,6 +1017,7 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/host_passes/fsr_pass.h
                src/video_core/renderer_vulkan/host_passes/pp_pass.cpp
                src/video_core/renderer_vulkan/host_passes/pp_pass.h
+               src/video_core/texture_cache/bc_formats.h
                src/video_core/texture_cache/blit_helper.cpp
                src/video_core/texture_cache/blit_helper.h
                src/video_core/texture_cache/host_compatibility.cpp
@@ -1055,6 +1056,11 @@ if(APPLE)
         endif()
     endforeach()
     set(VIDEO_CORE ${gen4_host_video_sources})
+else()
+    # GPU decode of BCn textures for devices that cannot sample them; used by the portable
+    # texture cache only (the macOS texture cache does not need it).
+    list(APPEND VIDEO_CORE src/video_core/texture_cache/bc_decoder.cpp
+                           src/video_core/texture_cache/bc_decoder.h)
 endif()
 
 set(IMGUI src/imgui/imgui_config.h

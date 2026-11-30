@@ -5,6 +5,7 @@
 
 #include <array>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <ranges>
 #include <span>
@@ -18,6 +19,7 @@
 #include "common/slot_vector.h"
 #include "shader_recompiler/resource.h"
 #include "video_core/multi_level_page_table.h"
+#include "video_core/texture_cache/bc_decoder.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
 #include "video_core/texture_cache/image_view.h"
@@ -340,6 +342,17 @@ private:
 
     void MarkAsMaybeDirty(ImageId image_id, Image& image);
 
+    /// True when the image is a BCn texture held uncompressed (Instance::NeedsBcDecode): its host
+    /// contents cannot be read back or copied as guest block data.
+    bool IsBcDecoded(const Image& image) const;
+
+    /// False when an image-to-image copy between `dst` and `src` would be invalid because one or
+    /// both hold decoded BCn texels (different texel sizes, extents in texels vs blocks).
+    bool CanCopyHostImage(const Image& dst, const Image& src) const;
+
+    /// The decoder for such images, created on first use.
+    BcDecoder& GetBcDecoder();
+
     /// Removes the image and any views/surface metas that reference it.
     void DeleteImage(ImageId image_id);
 
@@ -360,6 +373,7 @@ private:
     PageManager& tracker;
     BlitHelper blit_helper;
     TileManager tile_manager;
+    std::unique_ptr<BcDecoder> bc_decoder; ///< BCn uploads on a device that cannot sample BCn
     Common::SlotVector<Image> slot_images;
     Common::SlotVector<ImageView> slot_image_views;
     // One guest S# can serve both ordinary and comparison instructions.
