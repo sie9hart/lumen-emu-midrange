@@ -28,6 +28,10 @@ u32 MinimumVulkanApiVersion() {
 
 void SetDeviceTier(const DeviceTier& tier) {
     current_tier = tier;
+    if (tier.powervr) {
+        LOG_WARNING(Render_Vulkan, "PowerVR driver: push descriptors off, descriptor pools rotate "
+                                   "on out-of-memory");
+    }
     if (tier.below_13) {
         LOG_INFO(Render_Vulkan,
                  "Mid-range tier: Vulkan {}.{} device, 1.2/1.3 features through extensions "

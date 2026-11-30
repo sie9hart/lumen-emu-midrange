@@ -180,8 +180,12 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout set_layout) {
     }
 
     // The pool has run out. Record current tick and place it in pending list.
+    // Some drivers (PowerVR) report an exhausted pool as out of device/host memory, which the
+    // spec allows; a real out-of-memory still fails on the fresh pool below.
     ASSERT_MSG(result == vk::Result::eErrorOutOfPoolMemory ||
-                   result == vk::Result::eErrorFragmentedPool,
+                   result == vk::Result::eErrorFragmentedPool ||
+                   result == vk::Result::eErrorOutOfDeviceMemory ||
+                   result == vk::Result::eErrorOutOfHostMemory,
                "Unexpected error during descriptor set allocation: {}", vk::to_string(result));
     pending_pools.emplace_back(curr_pool, master_semaphore->CurrentTick());
     if (const auto [pool, tick] = pending_pools.front(); master_semaphore->IsFree(tick)) {

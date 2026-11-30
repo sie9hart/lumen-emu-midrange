@@ -18,6 +18,8 @@ struct DeviceTier {
     bool dynamic_rendering{true};
     bool extended_dynamic_state{true};
     bool extended_dynamic_state2{true};
+    bool powervr{};    ///< Imagination PowerVR: gates driver workarounds, not missing features.
+    bool tile_based{}; ///< PowerVR or Mali.
 };
 
 /// The lowest Vulkan version the renderer accepts. 1.1 unless LUMEN_VK11=0 (or a Metal build).

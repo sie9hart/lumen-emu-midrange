@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -47,7 +49,23 @@ std::vector<std::string> GetSupportedExtensions(vk::PhysicalDevice physical) {
     return supported_extensions;
 }
 
-vk::FormatProperties3 GetFormatProperties(vk::PhysicalDevice physical, vk::Format format) {
+vk::FormatProperties3 GetFormatProperties(vk::PhysicalDevice physical, vk::Format format,
+                                          bool flags2) {
+    if (!flags2) {
+        // Mid-range tier: without VK_KHR_format_feature_flags2 (and below Vulkan 1.3) the driver
+        // does not fill FormatProperties3. The 32-bit flags share their bit values with the
+        // 64-bit ones, so the legacy query is widened into the same table.
+        const vk::FormatProperties legacy = physical.getFormatProperties(format);
+        const auto widen = [](vk::FormatFeatureFlags flags) {
+            return vk::FormatFeatureFlags2(
+                static_cast<VkFormatFeatureFlags2>(static_cast<VkFormatFeatureFlags>(flags)));
+        };
+        vk::FormatProperties3 widened{};
+        widened.linearTilingFeatures = widen(legacy.linearTilingFeatures);
+        widened.optimalTilingFeatures = widen(legacy.optimalTilingFeatures);
+        widened.bufferFeatures = widen(legacy.bufferFeatures);
+        return widened;
+    }
     vk::FormatProperties3 properties3{};
     vk::FormatProperties2 properties2 = {
         .pNext = &properties3,
@@ -57,18 +75,18 @@ vk::FormatProperties3 GetFormatProperties(vk::PhysicalDevice physical, vk::Forma
 }
 
 std::unordered_map<vk::Format, vk::FormatProperties3> GetFormatProperties(
-    vk::PhysicalDevice physical) {
+    vk::PhysicalDevice physical, bool flags2) {
     std::unordered_map<vk::Format, vk::FormatProperties3> format_properties;
     for (const auto& format_info : LiverpoolToVK::SurfaceFormats()) {
         const auto format = format_info.vk_format;
         if (!format_properties.contains(format)) {
-            format_properties.emplace(format, GetFormatProperties(physical, format));
+            format_properties.emplace(format, GetFormatProperties(physical, format, flags2));
         }
     }
     for (const auto& format_info : LiverpoolToVK::DepthFormats()) {
         const auto format = format_info.vk_format;
         if (!format_properties.contains(format)) {
-            format_properties.emplace(format, GetFormatProperties(physical, format));
+            format_properties.emplace(format, GetFormatProperties(physical, format, flags2));
         }
     }
     // Other miscellaneous formats, e.g. for color buffers, swizzles, or compatibility
@@ -80,7 +98,7 @@ std::unordered_map<vk::Format, vk::FormatProperties3> GetFormatProperties(
     };
     for (const auto& format : misc_formats) {
         if (!format_properties.contains(format)) {
-            format_properties.emplace(format, GetFormatProperties(physical, format));
+            format_properties.emplace(format, GetFormatProperties(physical, format, flags2));
         }
     }
     return format_properties;
@@ -171,7 +189,14 @@ Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
         debug_callback = CreateDebugCallback(*instance);
     }
     available_extensions = GetSupportedExtensions(physical_device);
-    format_properties = GetFormatProperties(physical_device);
+    {
+        const bool flags2 =
+            properties.apiVersion >= VK_API_VERSION_1_3 ||
+            std::ranges::find(available_extensions,
+                              std::string_view{VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME}) !=
+                available_extensions.end();
+        format_properties = GetFormatProperties(physical_device, flags2);
+    }
     memory_properties = physical_device.getMemoryProperties();
     CollectDeviceParameters();
     CreateDevice();
@@ -214,10 +239,23 @@ void Instance::CreateDevice() {
     DeviceTier tier{};
     const u32 device_api = VK_MAKE_API_VERSION(0, VK_API_VERSION_MAJOR(properties.apiVersion),
                                                VK_API_VERSION_MINOR(properties.apiVersion), 0);
-    tier.api_version = std::min(device_api, TargetVulkanApiVersion);
+    // The instance is created at the loader's version, so a newer device behind an older loader
+    // only offers the loader's core version.
+    const u32 loader_api = VK_MAKE_API_VERSION(0, VK_API_VERSION_MAJOR(loader_version),
+                                               VK_API_VERSION_MINOR(loader_version), 0);
+    const u32 effective_api = loader_version ? std::min(device_api, loader_api) : device_api;
+    tier.api_version = std::min(effective_api, TargetVulkanApiVersion);
+    {
+        // Imagination's PCI vendor id, or the device name for drivers that report another id.
+        std::string name = properties.deviceName.data();
+        std::ranges::transform(name, name.begin(), [](unsigned char c) { return std::tolower(c); });
+        tier.powervr = properties.vendorID == 0x1010 || name.find("powervr") != std::string::npos;
+        tier.tile_based = tier.powervr || properties.vendorID == 0x13B5 ||
+                          name.find("mali") != std::string::npos;
+    }
 #if !defined(LUMEN_GEN4_NATIVE_METAL)
-    tier.below_13 = device_api < VK_API_VERSION_1_3;
-    tier.below_12 = device_api < VK_API_VERSION_1_2;
+    tier.below_13 = effective_api < VK_API_VERSION_1_3;
+    tier.below_12 = effective_api < VK_API_VERSION_1_2;
 #endif
     auto feature_chain =
         vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features,
@@ -388,7 +426,14 @@ void Instance::CreateDevice() {
     // VK_KHR_push_descriptor is optional. A queried maxPushDescriptors value alone
     // does not establish that the extension is available and enabled. All descriptor
     // layouts must check this capability before selecting the push-descriptor path.
-    push_descriptor = add_extension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    // PowerVR: pushing 10-20 descriptors per draw overruns a driver heap block (corruption and
+    // crashes in later calls), so the descriptor-set fallback is used there.
+    // LUMEN_PUSH_DESCRIPTORS=1 re-enables them for comparison.
+    {
+        const char* push_env = std::getenv("LUMEN_PUSH_DESCRIPTORS");
+        const bool allow_push = push_env ? push_env[0] == '1' : !tier.powervr;
+        push_descriptor = allow_push && add_extension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    }
     // VK_EXT_vertex_attribute_divisor is also optional. When unavailable, instanced
     // (step-rate) vertex fetch silently degrades to per-vertex (divisor=1). Per-vertex
     // attributes are unaffected. Mali/Immortalis drivers do not expose this extension.
@@ -615,8 +660,10 @@ void Instance::CreateDevice() {
             feature_chain.get<vk::PhysicalDeviceSynchronization2Features>().synchronization2 &&
             add_extension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
         vk13_features.synchronization2 = ext_sync2;
+        // On 1.1, VK_KHR_dynamic_rendering depends on VK_KHR_depth_stencil_resolve (core 1.2).
         ext_dynamic_rendering =
             feature_chain.get<vk::PhysicalDeviceDynamicRenderingFeatures>().dynamicRendering &&
+            (!tier.below_12 || add_extension(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME)) &&
             add_extension(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
         vk13_features.dynamicRendering = ext_dynamic_rendering;
         ext_demote = feature_chain.get<vk::PhysicalDeviceShaderDemoteToHelperInvocationFeatures>()
@@ -1179,6 +1226,10 @@ void Instance::CollectToolingInfo() const {
         driver_id == vk::DriverId::eIntelProprietaryWindows) {
         // AMD: Causes issues with Reshade.
         // Intel: Causes crash on start.
+        return;
+    }
+    if (UsingMidRangeTier() && !VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceToolProperties) {
+        // Core 1.3 query; below 1.3 the slot is only filled by VK_EXT_tooling_info.
         return;
     }
     const auto [tools_result, tools] = physical_device.getToolProperties();
