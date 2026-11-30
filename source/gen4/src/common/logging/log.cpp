@@ -282,8 +282,19 @@ void UpdateSinks() {
     // LUMEN_LOGCAT_LEVEL (trace, debug, info, warning, error) mirrors more lines to logcat.
     if (const char* level = std::getenv("LUMEN_LOGCAT_LEVEL"); level && level[0]) {
         const std::string_view name{level};
-        critical_sink->set_level(name == "warning" ? spdlog::level::warn
-                                                   : spdlog::level::from_str(std::string{name}));
+        auto mirrored = spdlog::level::critical;
+        if (name == "trace") {
+            mirrored = spdlog::level::trace;
+        } else if (name == "debug") {
+            mirrored = spdlog::level::debug;
+        } else if (name == "info") {
+            mirrored = spdlog::level::info;
+        } else if (name == "warning" || name == "warn") {
+            mirrored = spdlog::level::warn;
+        } else if (name == "error") {
+            mirrored = spdlog::level::err;
+        }
+        critical_sink->set_level(mirrored);
     }
 #endif
 
