@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
+
 #include "common/assert.h"
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "common/path_util.h"
 #include "common/thread.h"
 #include "core/emulator_settings.h"
+#include "video_core/renderer_vulkan/vk_device_profile.h"
 #include "video_core/renderer_vulkan/vk_driver_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 
@@ -48,6 +51,17 @@ DriverPipelineCache::DriverPipelineCache(const Instance& instance)
     ASSERT_MSG(result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
                vk::to_string(result));
     cache = std::move(created_cache);
+    const char* seeded_env = std::getenv("LUMEN_COMPUTE_SEEDED_CACHE");
+    const bool separate_compute =
+        (seeded_env && *seeded_env) ? seeded_env[0] != '1' : GetDeviceTier().powervr;
+    if (separate_compute) {
+        auto [compute_result, created_compute] = device.createPipelineCacheUnique({});
+        ASSERT_MSG(compute_result == vk::Result::eSuccess,
+                   "Failed to create compute pipeline cache: {}", vk::to_string(compute_result));
+        compute_cache = std::move(created_compute);
+        LOG_WARNING(Render_Vulkan, "Compute pipelines use an unseeded, unsaved pipeline cache "
+                                   "(LUMEN_COMPUTE_SEEDED_CACHE=1 shares the disk cache)");
+    }
     last_size = initial_data.size();
     last_hash = DriverCacheStorage::Hash(initial_data);
     if (!path.empty()) {

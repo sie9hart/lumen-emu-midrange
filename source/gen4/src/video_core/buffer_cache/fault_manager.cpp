@@ -76,7 +76,8 @@ FaultManager::FaultManager(const Vulkan::Instance& instance, Vulkan::Scheduler& 
         .stage = shader_ci,
         .layout = *fault_process_pipeline_layout,
     };
-    fault_process_pipeline = Vulkan::Check(device.createComputePipelineUnique({}, pipeline_info));
+    fault_process_pipeline = Vulkan::Check(Vulkan::GuardedCompile(
+        [&] { return device.createComputePipelineUnique({}, pipeline_info); }));
     Vulkan::SetObjectName(device, *fault_process_pipeline, "Fault Buffer Parser Pipeline");
 
     device.destroyShaderModule(module);

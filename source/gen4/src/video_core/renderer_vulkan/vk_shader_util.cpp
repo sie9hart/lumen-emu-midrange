@@ -1,12 +1,15 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <glslang/Include/ResourceLimits.h>
 #include <glslang/Public/ShaderLang.h>
 #include <glslang/SPIRV/GlslangToSpv.h>
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "video_core/renderer_vulkan/vk_device_profile.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
 namespace Vulkan {
@@ -254,13 +257,52 @@ vk::ShaderModule Compile(std::string_view code, vk::ShaderStageFlagBits stage, v
     return CompileSPV(out_code, device);
 }
 
+namespace {
+std::recursive_mutex& DriverCompileMutex() {
+    static std::recursive_mutex mutex;
+    return mutex;
+}
+
+/// LUMEN_PIPELINE_SERIAL: -1 when unset, otherwise 0 or 1.
+int SerialCompileOverride() {
+    static const int value = [] {
+        const char* env = std::getenv("LUMEN_PIPELINE_SERIAL");
+        return env && *env ? (env[0] == '1' ? 1 : 0) : -1;
+    }();
+    return value;
+}
+} // namespace
+
+bool SerializeDriverCompiles() {
+    const int forced = SerialCompileOverride();
+    return forced >= 0 ? forced == 1 : GetDeviceTier().powervr;
+}
+
+DriverCompileGuard::DriverCompileGuard() : locked{SerializeDriverCompiles()} {
+    if (locked) {
+        static std::once_flag reported;
+        std::call_once(reported, [] {
+            LOG_WARNING(Render_Vulkan, "Driver shader and pipeline compiles are serialised "
+                                       "(LUMEN_PIPELINE_SERIAL=0 allows concurrent compiles)");
+        });
+        DriverCompileMutex().lock();
+    }
+}
+
+DriverCompileGuard::~DriverCompileGuard() {
+    if (locked) {
+        DriverCompileMutex().unlock();
+    }
+}
+
 vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device) {
     const vk::ShaderModuleCreateInfo shader_info = {
         .codeSize = code.size() * sizeof(u32),
         .pCode = code.data(),
     };
 
-    auto [module_result, module] = device.createShaderModule(shader_info);
+    auto [module_result, module] =
+        GuardedCompile([&] { return device.createShaderModule(shader_info); });
     ASSERT_MSG(module_result == vk::Result::eSuccess, "Failed to compile SPIR-V shader: {}",
                vk::to_string(module_result));
     return module;
