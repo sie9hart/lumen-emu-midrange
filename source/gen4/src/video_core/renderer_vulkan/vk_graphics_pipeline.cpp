@@ -297,7 +297,8 @@ GraphicsPipeline::GraphicsPipeline(
             const auto& fs_info = runtime_infos[u32(Shader::LogicalStage::Fragment)].fs_info;
             const auto* fragment = infos[u32(Shader::LogicalStage::Fragment)];
             const u32 used_inputs = fragment ? fragment->active_fragment_input_mask : 0;
-            sdata.tcs = Shader::Backend::SPIRV::EmitAuxilaryTessShader(type, fs_info, used_inputs);
+            sdata.tcs = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
+                type, fs_info, used_inputs, std::min(profile.supported_spirv, 0x00010500U));
         }
         auxiliary_tcs = vk::UniqueShaderModule{CompileSPV(sdata.tcs, device), {device}};
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
@@ -319,7 +320,8 @@ GraphicsPipeline::GraphicsPipeline(
             const auto* fragment = infos[u32(Shader::LogicalStage::Fragment)];
             const u32 used_inputs = fragment ? fragment->active_fragment_input_mask : 0;
             sdata.tes = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
-                AuxShaderType::PassthroughTES, fs_info, used_inputs);
+                AuxShaderType::PassthroughTES, fs_info, used_inputs,
+                std::min(profile.supported_spirv, 0x00010500U));
         }
         auxiliary_tes = vk::UniqueShaderModule{CompileSPV(sdata.tes, device), {device}};
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{

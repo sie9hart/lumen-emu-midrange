@@ -380,7 +380,13 @@ void PipelineCache::WarmUp() {
                                            std::move(profile_data));
         return;
     }
-    if (std::memcmp(profile_data.data(), &profile, sizeof(profile)) != 0) {
+    // Outside the mid-range tier only the bytes before the tier fields are compared, so a cache
+    // saved before those fields existed still matches on a Vulkan 1.3 device. On the tier the
+    // whole profile, tier fields included, identifies the cache.
+    const std::size_t compared_size =
+        UsingMidRangeTier() ? sizeof(profile) : Shader::MidRangeProfileOffset;
+    if (profile_data.size() < compared_size ||
+        std::memcmp(profile_data.data(), &profile, compared_size) != 0) {
         LOG_WARNING(Render,
                     "Pipeline cache isn't compatible with current system. Ignoring the cache");
         Storage::DataBase::Instance().Close();

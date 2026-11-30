@@ -21,6 +21,7 @@ VK_DEFINE_HANDLE(VmaAllocator)
 namespace Vulkan {
 
 class RenderPassCache;
+class NullResources;
 
 class Instance {
 public:
@@ -181,6 +182,42 @@ public:
     /// Returns true when the nullDescriptor feature of VK_EXT_robustness2 is supported.
     bool IsNullDescriptorSupported() const {
         return robustness2 && robustness2_features.nullDescriptor;
+    }
+
+    /// Mid-range tier without nullDescriptor: zero-filled stand-ins for unbound descriptors and
+    /// vertex buffers. Null on every other device, which keeps its existing paths.
+    const NullResources* GetNullResources() const {
+        return null_resources.get();
+    }
+
+    /// Returns true when shaders may use OpDemoteToHelperInvocation (core 1.3, or the EXT).
+    bool IsShaderDemoteToHelperInvocationSupported() const {
+        return vk13_features.shaderDemoteToHelperInvocation;
+    }
+
+    /// Returns true when shaders may declare SPV_KHR_float_controls (core 1.2, or the KHR).
+    bool IsShaderFloatControlsSupported() const {
+        return shader_float_controls;
+    }
+
+    /// Returns true when vertex/tessellation shaders may write Layer (core 1.2 or the EXT).
+    bool IsShaderOutputLayerSupported() const {
+        return vk12_features.shaderOutputLayer;
+    }
+
+    /// Returns true when vertex/tessellation shaders may write ViewportIndex.
+    bool IsShaderOutputViewportIndexSupported() const {
+        return vk12_features.shaderOutputViewportIndex;
+    }
+
+    /// Returns true when vkCmdDraw(Indexed)IndirectCount may be recorded.
+    bool IsDrawIndirectCountSupported() const {
+        return vk12_features.drawIndirectCount;
+    }
+
+    /// Returns true when samplers may use VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE.
+    bool IsSamplerMirrorClampToEdgeSupported() const {
+        return vk12_features.samplerMirrorClampToEdge;
     }
 
     /// Returns true when VK_KHR_fragment_shader_barycentric is supported.
@@ -595,8 +632,10 @@ private:
     bool shader_clock{};
     bool supports_memory_budget{};
     bool supports_block_texel_view{};
+    bool shader_float_controls{true};
     u64 total_memory_budget{};
     std::vector<size_t> valid_heaps;
+    std::unique_ptr<NullResources> null_resources;
 };
 
 } // namespace Vulkan

@@ -7,6 +7,7 @@
 #include "core/memory.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/vk_device_profile.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/texture_cache/texture_cache.h"
 
@@ -72,15 +73,26 @@ Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sample
         .customBorderColor = vk::ClearColorValue{.float32 = std::bit_cast<std::array<float, 4>>(border)},
         .format = vk::Format::eR32G32B32A32Sfloat,
     };
+    // Mid-range tier: mirror-clamp-to-edge is core 1.2 (or VK_KHR_sampler_mirror_clamp_to_edge).
+    // Without it, mirror-once modes use mirrored repeat, which matches them on [-1, 2].
+    const bool mirror_clamp =
+        !UsingMidRangeTier() || instance.IsSamplerMirrorClampToEdgeSupported();
+    const auto address_mode = [mirror_clamp](AmdGpu::ClampMode mode) {
+        const vk::SamplerAddressMode vk_mode = LiverpoolToVK::ClampMode(mode);
+        if (!mirror_clamp && vk_mode == vk::SamplerAddressMode::eMirrorClampToEdge) {
+            return vk::SamplerAddressMode::eMirroredRepeat;
+        }
+        return vk_mode;
+    };
 
     const vk::SamplerCreateInfo sampler_ci = {
         .pNext = border_color == vk::BorderColor::eFloatCustomEXT ? &custom_color : nullptr,
         .magFilter = LiverpoolToVK::Filter(sampler.xy_mag_filter),
         .minFilter = LiverpoolToVK::Filter(sampler.xy_min_filter),
         .mipmapMode = mip_mode,
-        .addressModeU = LiverpoolToVK::ClampMode(sampler.clamp_x),
-        .addressModeV = LiverpoolToVK::ClampMode(sampler.clamp_y),
-        .addressModeW = LiverpoolToVK::ClampMode(sampler.clamp_z),
+        .addressModeU = address_mode(sampler.clamp_x),
+        .addressModeV = address_mode(sampler.clamp_y),
+        .addressModeW = address_mode(sampler.clamp_z),
         .mipLodBias = std::clamp(sampler.LodBias(), -instance.MaxSamplerLodBias(),
                                  instance.MaxSamplerLodBias()),
         .anisotropyEnable = anisotropy_enable,

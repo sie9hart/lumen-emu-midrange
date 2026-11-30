@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <optional>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -18,6 +19,7 @@
 #include "video_core/renderer_vulkan/vk_device_profile.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_memory_budget.h"
+#include "video_core/renderer_vulkan/vk_null_resources.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_startup_error.h"
@@ -50,22 +52,46 @@ std::vector<std::string> GetSupportedExtensions(vk::PhysicalDevice physical) {
     return supported_extensions;
 }
 
+[[maybe_unused]] bool HasExtension(const std::vector<std::string>& extensions,
+                                   std::string_view name) {
+    return std::ranges::find(extensions, name) != extensions.end();
+}
+
+/// Mid-range tier: a device below Vulkan 1.3 without VK_KHR_format_feature_flags2 cannot fill
+/// VkFormatProperties3 (it would stay zero and mark every format unsupported). Its 32-bit flags
+/// are widened instead; the storage-without-format bits, which only exist in the 64-bit flags,
+/// follow from the matching device features.
+struct LegacyFormatQuery {
+    bool storage_read_without_format{};
+    bool storage_write_without_format{};
+};
+
+vk::FormatFeatureFlags2 WidenFormatFeatures(vk::FormatFeatureFlags flags,
+                                            const LegacyFormatQuery& legacy) {
+    vk::FormatFeatureFlags2 widened{
+        static_cast<VkFormatFeatureFlags2>(static_cast<VkFormatFeatureFlags>(flags))};
+    if (widened & vk::FormatFeatureFlagBits2::eStorageImage) {
+        if (legacy.storage_read_without_format) {
+            widened |= vk::FormatFeatureFlagBits2::eStorageReadWithoutFormat;
+        }
+        if (legacy.storage_write_without_format) {
+            widened |= vk::FormatFeatureFlagBits2::eStorageWriteWithoutFormat;
+        }
+    }
+    return widened;
+}
+
 vk::FormatProperties3 GetFormatProperties(vk::PhysicalDevice physical, vk::Format format,
-                                          bool flags2) {
-    if (!flags2) {
-        // Mid-range tier: without VK_KHR_format_feature_flags2 (and below Vulkan 1.3) the driver
-        // does not fill FormatProperties3. The 32-bit flags share their bit values with the
-        // 64-bit ones, so the legacy query is widened into the same table.
-        const vk::FormatProperties legacy = physical.getFormatProperties(format);
-        const auto widen = [](vk::FormatFeatureFlags flags) {
-            return vk::FormatFeatureFlags2(
-                static_cast<VkFormatFeatureFlags2>(static_cast<VkFormatFeatureFlags>(flags)));
-        };
-        vk::FormatProperties3 widened{};
-        widened.linearTilingFeatures = widen(legacy.linearTilingFeatures);
-        widened.optimalTilingFeatures = widen(legacy.optimalTilingFeatures);
-        widened.bufferFeatures = widen(legacy.bufferFeatures);
-        return widened;
+                                          const LegacyFormatQuery* legacy) {
+    if (legacy) {
+        const vk::FormatProperties properties = physical.getFormatProperties(format);
+        vk::FormatProperties3 properties3{};
+        properties3.linearTilingFeatures =
+            WidenFormatFeatures(properties.linearTilingFeatures, *legacy);
+        properties3.optimalTilingFeatures =
+            WidenFormatFeatures(properties.optimalTilingFeatures, *legacy);
+        properties3.bufferFeatures = WidenFormatFeatures(properties.bufferFeatures, *legacy);
+        return properties3;
     }
     vk::FormatProperties3 properties3{};
     vk::FormatProperties2 properties2 = {
@@ -76,18 +102,21 @@ vk::FormatProperties3 GetFormatProperties(vk::PhysicalDevice physical, vk::Forma
 }
 
 std::unordered_map<vk::Format, vk::FormatProperties3> GetFormatProperties(
-    vk::PhysicalDevice physical, bool flags2) {
+    vk::PhysicalDevice physical, const LegacyFormatQuery* legacy) {
+    const auto query = [physical, legacy](vk::Format format) {
+        return GetFormatProperties(physical, format, legacy);
+    };
     std::unordered_map<vk::Format, vk::FormatProperties3> format_properties;
     for (const auto& format_info : LiverpoolToVK::SurfaceFormats()) {
         const auto format = format_info.vk_format;
         if (!format_properties.contains(format)) {
-            format_properties.emplace(format, GetFormatProperties(physical, format, flags2));
+            format_properties.emplace(format, query(format));
         }
     }
     for (const auto& format_info : LiverpoolToVK::DepthFormats()) {
         const auto format = format_info.vk_format;
         if (!format_properties.contains(format)) {
-            format_properties.emplace(format, GetFormatProperties(physical, format, flags2));
+            format_properties.emplace(format, query(format));
         }
     }
     // Other miscellaneous formats, e.g. for color buffers, swizzles, or compatibility
@@ -99,7 +128,7 @@ std::unordered_map<vk::Format, vk::FormatProperties3> GetFormatProperties(
     };
     for (const auto& format : misc_formats) {
         if (!format_properties.contains(format)) {
-            format_properties.emplace(format, GetFormatProperties(physical, format, flags2));
+            format_properties.emplace(format, query(format));
         }
     }
     return format_properties;
@@ -191,12 +220,23 @@ Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
     }
     available_extensions = GetSupportedExtensions(physical_device);
     {
-        const bool flags2 =
-            properties.apiVersion >= VK_API_VERSION_1_3 ||
-            std::ranges::find(available_extensions,
-                              std::string_view{VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME}) !=
-                available_extensions.end();
-        format_properties = GetFormatProperties(physical_device, flags2);
+        // Mid-range tier: below Vulkan 1.3 the 64-bit format flags need their extension.
+        std::optional<LegacyFormatQuery> legacy_formats;
+#if !defined(LUMEN_GEN4_NATIVE_METAL)
+        if (properties.apiVersion < VK_API_VERSION_1_3 &&
+            !HasExtension(available_extensions, VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME)) {
+            const vk::PhysicalDeviceFeatures device_features = physical_device.getFeatures();
+            legacy_formats = LegacyFormatQuery{
+                .storage_read_without_format =
+                    static_cast<bool>(device_features.shaderStorageImageReadWithoutFormat),
+                .storage_write_without_format =
+                    static_cast<bool>(device_features.shaderStorageImageWriteWithoutFormat),
+            };
+            LOG_INFO(Render_Vulkan, "Mid-range tier: format features read from the 32-bit flags");
+        }
+#endif
+        format_properties = GetFormatProperties(
+            physical_device, legacy_formats ? &*legacy_formats : nullptr);
     }
     memory_properties = physical_device.getMemoryProperties();
     CollectDeviceParameters();
@@ -207,11 +247,17 @@ Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
     CollectImageFormatInfo();
     std::fprintf(stderr, "LUMEN_HOST_INSTANCE_FORMATS_READY\n");
     CollectToolingInfo();
+    if (UsingMidRangeTier() && !IsNullDescriptorSupported()) {
+        // Without VK_EXT_robustness2 nullDescriptor, unbound descriptors and vertex buffers
+        // point at these zero-filled objects instead of VK_NULL_HANDLE.
+        null_resources = std::make_unique<NullResources>(*this);
+    }
     std::fprintf(stderr, "LUMEN_HOST_INSTANCE_READY\n");
 }
 
 Instance::~Instance() {
     if (ImGui::GetCurrentContext() != nullptr) ImGui::Core::Shutdown(GetDevice());
+    null_resources.reset();
     vmaDestroyAllocator(allocator);
 }
 
@@ -357,7 +403,16 @@ void Instance::CreateDevice() {
         vk::PhysicalDeviceProperties2, vk::PhysicalDeviceVulkan11Properties,
         vk::PhysicalDeviceVulkan12Properties, vk::PhysicalDeviceVulkan13Properties,
         vk::PhysicalDevicePushDescriptorPropertiesKHR, vk::PhysicalDeviceMaintenance7PropertiesKHR,
-        vk::PhysicalDeviceSubgroupProperties, vk::PhysicalDeviceSubgroupSizeControlProperties>{};
+        vk::PhysicalDeviceSubgroupProperties, vk::PhysicalDeviceSubgroupSizeControlProperties,
+        vk::PhysicalDeviceFloatControlsProperties>{};
+    // Mid-range tier: below 1.2 the float-control limits come from VK_KHR_shader_float_controls,
+    // which a Vulkan 1.1 driver may not have at all.
+    const bool float_controls_extension =
+        tier.below_12 &&
+        HasExtension(available_extensions, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
+    if (!float_controls_extension) {
+        properties_chain.unlink<vk::PhysicalDeviceFloatControlsProperties>();
+    }
     if (tier.below_12) {
         properties_chain.unlink<vk::PhysicalDeviceVulkan11Properties>();
         properties_chain.unlink<vk::PhysicalDeviceVulkan12Properties>();
@@ -382,6 +437,31 @@ void Instance::CreateDevice() {
         vk11_props.subgroupSupportedStages = subgroup.supportedStages;
         vk11_props.subgroupSupportedOperations = subgroup.supportedOperations;
         vk11_props.subgroupQuadOperationsInAllStages = subgroup.quadOperationsInAllStages;
+        // The 1.2 properties struct was not queried: only the float-control fields are read
+        // from it, and they stay "unsupported" unless the extension provides them.
+        vk12_props = vk::PhysicalDeviceVulkan12Properties{};
+        vk12_props.denormBehaviorIndependence = vk::ShaderFloatControlsIndependence::eNone;
+        vk12_props.roundingModeIndependence = vk::ShaderFloatControlsIndependence::eNone;
+        if (float_controls_extension) {
+            const auto& fc = properties_chain.get<vk::PhysicalDeviceFloatControlsProperties>();
+            vk12_props.denormBehaviorIndependence = fc.denormBehaviorIndependence;
+            vk12_props.roundingModeIndependence = fc.roundingModeIndependence;
+            vk12_props.shaderSignedZeroInfNanPreserveFloat16 =
+                fc.shaderSignedZeroInfNanPreserveFloat16;
+            vk12_props.shaderSignedZeroInfNanPreserveFloat32 =
+                fc.shaderSignedZeroInfNanPreserveFloat32;
+            vk12_props.shaderSignedZeroInfNanPreserveFloat64 =
+                fc.shaderSignedZeroInfNanPreserveFloat64;
+            vk12_props.shaderDenormPreserveFloat16 = fc.shaderDenormPreserveFloat16;
+            vk12_props.shaderDenormPreserveFloat32 = fc.shaderDenormPreserveFloat32;
+            vk12_props.shaderDenormPreserveFloat64 = fc.shaderDenormPreserveFloat64;
+            vk12_props.shaderDenormFlushToZeroFloat16 = fc.shaderDenormFlushToZeroFloat16;
+            vk12_props.shaderDenormFlushToZeroFloat32 = fc.shaderDenormFlushToZeroFloat32;
+            vk12_props.shaderDenormFlushToZeroFloat64 = fc.shaderDenormFlushToZeroFloat64;
+            vk12_props.shaderRoundingModeRTZFloat16 = fc.shaderRoundingModeRTZFloat16;
+            vk12_props.shaderRoundingModeRTZFloat32 = fc.shaderRoundingModeRTZFloat32;
+            vk12_props.shaderRoundingModeRTZFloat64 = fc.shaderRoundingModeRTZFloat64;
+        }
     }
     if (tier.below_13) {
         const auto& size_control =
@@ -394,7 +474,9 @@ void Instance::CreateDevice() {
     push_descriptor_props = properties_chain.get<vk::PhysicalDevicePushDescriptorPropertiesKHR>();
     LOG_INFO(Render_Vulkan, "Physical device subgroup size {}", vk11_props.subgroupSize);
 
-    boost::container::static_vector<const char*, 64> enabled_extensions;
+    // 96, not 64: the mid-range tier enables up to ~20 promoted-feature extensions of its own,
+    // and pushing past a static_vector's capacity is not a recoverable error.
+    boost::container::static_vector<const char*, 96> enabled_extensions;
     const auto add_extension = [&](std::string_view extension) -> bool {
         const auto result =
             std::find_if(available_extensions.begin(), available_extensions.end(),
@@ -655,8 +737,25 @@ void Instance::CreateDevice() {
             add_extension(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
         vk12_features.shaderOutputLayer =
             add_extension(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME);
+        // The extension has no feature struct: it grants both exports at once.
+        vk12_features.shaderOutputViewportIndex = vk12_features.shaderOutputLayer;
+        // Shaders may declare SPV_KHR_float_controls only with the extension enabled.
+        shader_float_controls =
+            float_controls_extension && add_extension(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
     }
     if (tier.below_13) {
+        // Shaders declare StorageImageRead/WriteWithoutFormat. Below 1.3 that is legal through
+        // the two core features or through this extension, which must then be enabled: the
+        // constructor read the 64-bit format flags (FormatProperties3) exactly when it exists.
+        const bool format_feature_flags2 =
+            add_extension(VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME);
+        if (!format_feature_flags2 && (!features.shaderStorageImageReadWithoutFormat ||
+                                       !features.shaderStorageImageWriteWithoutFormat)) {
+            LOG_WARNING(Render_Vulkan,
+                        "Mid-range tier: neither {} nor storage-image read/write without format; "
+                        "shaders using storage images may be rejected",
+                        VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME);
+        }
         ext_sync2 =
             feature_chain.get<vk::PhysicalDeviceSynchronization2Features>().synchronization2 &&
             add_extension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
@@ -929,6 +1028,20 @@ void Instance::CreateDevice() {
     if (!ext_subgroup_size) device_chain.unlink<vk::PhysicalDeviceSubgroupSizeControlFeatures>();
     if (!ext_image_robustness) device_chain.unlink<vk::PhysicalDeviceImageRobustnessFeatures>();
     if (!ext_maintenance4) device_chain.unlink<vk::PhysicalDeviceMaintenance4Features>();
+    if (tier.below_13) {
+        // Storage images are declared StorageImageRead/WriteWithoutFormat. Only Vulkan 1.3 (or
+        // VK_KHR_format_feature_flags2) makes that legal without these two core features.
+        auto& core_features = device_chain.get<vk::PhysicalDeviceFeatures2>().features;
+        core_features.shaderStorageImageReadWithoutFormat =
+            features.shaderStorageImageReadWithoutFormat;
+        core_features.shaderStorageImageWriteWithoutFormat =
+            features.shaderStorageImageWriteWithoutFormat;
+        if (!tier.below_12) {
+            // A 1.2 device exports ViewportIndex from vertex shaders through this core bit.
+            device_chain.get<vk::PhysicalDeviceVulkan12Features>().shaderOutputViewportIndex =
+                vk12_features.shaderOutputViewportIndex;
+        }
+    }
 #endif
     if (!custom_border_color) {
         device_chain.unlink<vk::PhysicalDeviceCustomBorderColorFeaturesEXT>();
@@ -1127,14 +1240,25 @@ void Instance::CreateAllocator() {
 }
 
 void Instance::CollectDeviceParameters() {
-    const vk::StructureChain property_chain =
-        physical_device
-            .getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceDriverProperties>();
-    const vk::PhysicalDeviceDriverProperties driver =
-        property_chain.get<vk::PhysicalDeviceDriverProperties>();
+#if !defined(LUMEN_GEN4_NATIVE_METAL)
+    // Mid-range tier: the driver properties struct is core 1.2; a 1.1 driver reports it only
+    // through VK_KHR_driver_properties.
+    if (properties.apiVersion < VK_API_VERSION_1_2 &&
+        !HasExtension(available_extensions, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME)) {
+        driver_id = vk::DriverId{};
+        vendor_name = "Unknown";
+    } else
+#endif
+    {
+        const vk::StructureChain property_chain =
+            physical_device.getProperties2<vk::PhysicalDeviceProperties2,
+                                           vk::PhysicalDeviceDriverProperties>();
+        const vk::PhysicalDeviceDriverProperties driver =
+            property_chain.get<vk::PhysicalDeviceDriverProperties>();
 
-    driver_id = driver.driverID;
-    vendor_name = driver.driverName.data();
+        driver_id = driver.driverID;
+        vendor_name = driver.driverName.data();
+    }
 
     const std::string model_name{GetModelName()};
     const std::string driver_version = GetDriverVersionName();
@@ -1234,8 +1358,9 @@ void Instance::CollectToolingInfo() const {
         // Intel: Causes crash on start.
         return;
     }
-    if (UsingMidRangeTier() && !VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceToolProperties) {
-        // Core 1.3 query; below 1.3 the slot is only filled by VK_EXT_tooling_info.
+    if (UsingMidRangeTier()) {
+        // vkGetPhysicalDeviceToolProperties is core 1.3; below that it may be a null entry point.
+        // The tool list is diagnostic only.
         return;
     }
     const auto [tools_result, tools] = physical_device.getToolProperties();

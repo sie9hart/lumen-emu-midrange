@@ -21,6 +21,7 @@
 #include "video_core/renderer_vulkan/vk_baked_state.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_null_resources.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/frame_ledger.h"
 #include "video_core/staging_diag.h"
@@ -615,8 +616,13 @@ void BufferCache::BindVertexBuffers(const Vulkan::GraphicsPipeline& pipeline) {
     Vulkan::VertexInputs<vk::DeviceSize> host_offsets;
     Vulkan::VertexInputs<vk::DeviceSize> host_sizes;
     Vulkan::VertexInputs<vk::DeviceSize> host_strides;
-    const auto null_buffer =
-        instance.IsNullDescriptorSupported() ? VK_NULL_HANDLE : GetBuffer(NULL_BUFFER_ID).Handle();
+    vk::Buffer null_buffer{};
+    if (!instance.IsNullDescriptorSupported()) {
+        // Mid-range tier without nullDescriptor: unused streams read the zero-filled stand-in.
+        const auto* null_resources = instance.GetNullResources();
+        null_buffer =
+            null_resources ? null_resources->Buffer() : GetBuffer(NULL_BUFFER_ID).Handle();
+    }
     for (const auto& buffer : guest_buffers) {
         if (buffer.GetSize() > 0) {
             const auto host_buffer_info =
