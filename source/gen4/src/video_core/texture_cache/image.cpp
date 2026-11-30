@@ -141,7 +141,10 @@ Image::Image(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
             flags |= vk::ImageCreateFlagBits::e2DViewCompatibleEXT;
         }
     }
-    if (info.props.is_block && instance->IsBlockTexelViewSupported()) {
+    // A BCn image the device cannot sample is created uncompressed and decoded on upload
+    // (bc_decoder.cpp); the block-texel-view flag is only valid on compressed formats.
+    if (info.props.is_block && instance->IsBlockTexelViewSupported() &&
+        !instance->NeedsBcDecode(info.pixel_format)) {
         flags |= vk::ImageCreateFlagBits::eBlockTexelViewCompatible;
     }
 
