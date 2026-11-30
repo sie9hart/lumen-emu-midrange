@@ -63,3 +63,4 @@ __pycache__/
 /source/3rdparty/fex/
 /source/3rdparty/fex-gen4/
 /source/3rdparty/sirit-gen4/
+!/midrange-host/
