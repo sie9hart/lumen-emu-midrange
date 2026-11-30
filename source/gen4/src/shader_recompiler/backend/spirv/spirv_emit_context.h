@@ -91,8 +91,17 @@ public:
         if (builtin) {
             Decorate(id, spv::Decoration::BuiltIn, *builtin);
         }
-        interfaces.push_back(id);
+        if (storage_class == spv::StorageClass::Input ||
+            storage_class == spv::StorageClass::Output || ListsNonIoInterfaces()) {
+            interfaces.push_back(id);
+        }
         return id;
+    }
+
+    /// SPIR-V 1.4+ lists every global variable in OpEntryPoint; before 1.4 (the Vulkan 1.1
+    /// tier emits 1.3) the interface may hold Input and Output variables only.
+    [[nodiscard]] bool ListsNonIoInterfaces() const {
+        return profile.supported_spirv >= 0x00010400U;
     }
 
     [[nodiscard]] Id ConstU32(u32 value) {

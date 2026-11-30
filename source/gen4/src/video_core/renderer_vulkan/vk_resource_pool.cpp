@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <optional>
 #include "common/assert.h"
+#include "video_core/renderer_vulkan/vk_device_profile.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
@@ -180,8 +181,13 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout set_layout) {
     }
 
     // The pool has run out. Record current tick and place it in pending list.
+    // Mid-range tier: the PowerVR B-Series driver reports an exhausted pool as out of device
+    // (or host) memory, which the spec allows; a real memory failure still asserts below.
+    const bool tier_pool_exhausted =
+        UsingMidRangeTier() && (result == vk::Result::eErrorOutOfDeviceMemory ||
+                                result == vk::Result::eErrorOutOfHostMemory);
     ASSERT_MSG(result == vk::Result::eErrorOutOfPoolMemory ||
-                   result == vk::Result::eErrorFragmentedPool,
+                   result == vk::Result::eErrorFragmentedPool || tier_pool_exhausted,
                "Unexpected error during descriptor set allocation: {}", vk::to_string(result));
     pending_pools.emplace_back(curr_pool, master_semaphore->CurrentTick());
     if (const auto [pool, tick] = pending_pools.front(); master_semaphore->IsFree(tick)) {
@@ -210,8 +216,14 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout set_layout) {
 }
 
 void DescriptorHeap::CreateDescriptorPool() {
+    // The update-after-bind flag is core 1.2 (VK_EXT_descriptor_indexing before that); no layout
+    // uses it, so a Vulkan 1.1 device simply creates the pool without it.
+    const vk::DescriptorPoolCreateFlags pool_flags =
+        GetDeviceTier().below_12 ? vk::DescriptorPoolCreateFlags{}
+                                 : vk::DescriptorPoolCreateFlags{
+                                       vk::DescriptorPoolCreateFlagBits::eUpdateAfterBind};
     const vk::DescriptorPoolCreateInfo pool_info = {
-        .flags = vk::DescriptorPoolCreateFlagBits::eUpdateAfterBind,
+        .flags = pool_flags,
         .maxSets = descriptor_heap_count,
         .poolSizeCount = static_cast<u32>(pool_sizes.size()),
         .pPoolSizes = pool_sizes.data(),

@@ -82,7 +82,19 @@ void EmitEpilogue(EmitContext& ctx) {
 }
 
 void EmitDiscard(EmitContext& ctx) {
-    ctx.OpDemoteToHelperInvocationEXT();
+    if (ctx.profile.supports_demote_to_helper_invocation) {
+        ctx.OpDemoteToHelperInvocationEXT();
+        return;
+    }
+    // Mid-range tier without demote: OpKill terminates its block, so it lives in a selection of
+    // its own and the code after the discard continues in a fresh (never reached) block.
+    const Id kill_label{ctx.OpLabel()};
+    const Id impossible_label{ctx.OpLabel()};
+    ctx.OpSelectionMerge(impossible_label, spv::SelectionControlMask::MaskNone);
+    ctx.OpBranchConditional(ctx.true_value, kill_label, impossible_label);
+    ctx.AddLabel(kill_label);
+    ctx.OpKill();
+    ctx.AddLabel(impossible_label);
 }
 
 void EmitDiscardCond(EmitContext& ctx, Id condition) {
@@ -91,8 +103,12 @@ void EmitDiscardCond(EmitContext& ctx, Id condition) {
     ctx.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
     ctx.OpBranchConditional(condition, kill_label, merge_label);
     ctx.AddLabel(kill_label);
-    ctx.OpDemoteToHelperInvocationEXT();
-    ctx.OpBranch(merge_label);
+    if (ctx.profile.supports_demote_to_helper_invocation) {
+        ctx.OpDemoteToHelperInvocationEXT();
+        ctx.OpBranch(merge_label);
+    } else {
+        ctx.OpKill(); // Terminates the block: no branch to the merge after it.
+    }
     ctx.AddLabel(merge_label);
 }
 

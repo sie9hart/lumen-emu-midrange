@@ -22,6 +22,7 @@
 #include "video_core/renderer_vulkan/legacy_vertex_attributes.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/primitive_expansion.h"
+#include "video_core/renderer_vulkan/vk_device_profile.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -34,6 +35,31 @@ using Shader::Output;
 using Shader::Stage;
 
 constexpr static auto SpirvVersion1_6 = 0x00010600U;
+constexpr static auto SpirvVersion1_5 = 0x00010500U;
+constexpr static auto SpirvVersion1_3 = 0x00010300U;
+
+/// Mid-range tier (vk_device_profile.h): Vulkan 1.1 accepts SPIR-V up to 1.3 and Vulkan 1.2 up
+/// to 1.5, and the shader features that are core in 1.3 come from extensions the device may
+/// lack. Never called on a Vulkan 1.3 device, whose profile stays as built above.
+static void ApplyMidRangeShaderProfile(const Instance& instance, Shader::Profile& profile) {
+    profile.supported_spirv = GetDeviceTier().below_12 ? SpirvVersion1_3 : SpirvVersion1_5;
+    profile.supports_demote_to_helper_invocation =
+        instance.IsShaderDemoteToHelperInvocationSupported();
+    profile.supports_float_controls = instance.IsShaderFloatControlsSupported();
+    profile.supports_layer_output = instance.IsShaderOutputLayerSupported();
+    profile.supports_viewport_index_output = instance.IsShaderOutputViewportIndexSupported();
+    if (profile.supported_spirv < 0x00010400U) {
+        // SPV_KHR_workgroup_memory_explicit_layout requires SPIR-V 1.4.
+        profile.supports_workgroup_explicit_memory_layout = false;
+    }
+    LOG_INFO(Render_Vulkan,
+             "Mid-range tier shader profile: SPIR-V {}.{}, demote {}, float controls {}, "
+             "layer/viewport export {}/{}, subgroup size {}",
+             (profile.supported_spirv >> 16) & 0xff, (profile.supported_spirv >> 8) & 0xff,
+             profile.supports_demote_to_helper_invocation, profile.supports_float_controls,
+             profile.supports_layer_output, profile.supports_viewport_index_output,
+             profile.subgroup_size);
+}
 
 constexpr static std::array DescriptorHeapSizes = {
     vk::DescriptorPoolSize{vk::DescriptorType::eUniformBuffer, 512},
@@ -366,6 +392,9 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .max_cull_distances = instance_.GetMaxCullDistances(),
         .max_combined_clip_and_cull_distances = instance_.GetMaxCombinedClipAndCullDistances(),
     };
+    if (UsingMidRangeTier()) {
+        ApplyMidRangeShaderProfile(instance, profile);
+    }
     if (profile.needs_bit_preserving_buffer0_loads) {
         LOG_WARNING(Render_Vulkan,
                     "Forcing buffer #0 F32 loads as U32 bitcast on {} (IEEE-bit preserving)",

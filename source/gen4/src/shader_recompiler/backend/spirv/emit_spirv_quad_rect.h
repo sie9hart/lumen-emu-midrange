@@ -18,8 +18,11 @@ enum class AuxShaderType : u32 {
     PassthroughTES,
 };
 
+/// `spirv_version` stays 1.5 unless the device accepts less (the mid-range tier emits 1.3); the
+/// module only uses Input/Output interfaces, so it is valid at either version.
 [[nodiscard]] std::vector<u32> EmitAuxilaryTessShader(AuxShaderType type,
                                                       const FragmentRuntimeInfo& fs_info,
-                                                      u32 used_input_mask);
+                                                      u32 used_input_mask,
+                                                      u32 spirv_version = 0x00010500);
 
 } // namespace Shader::Backend::SPIRV

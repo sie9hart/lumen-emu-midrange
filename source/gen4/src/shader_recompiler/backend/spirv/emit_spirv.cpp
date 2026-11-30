@@ -337,11 +337,25 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
     }
     if (stage == LogicalStage::Vertex || stage == LogicalStage::TessellationControl ||
         stage == LogicalStage::TessellationEval) {
-        if (info.stores.GetAny(IR::Attribute::RenderTargetIndex)) {
-            ctx.AddCapability(spv::Capability::ShaderLayer);
-        }
-        if (info.stores.GetAny(IR::Attribute::ViewportIndex)) {
-            ctx.AddCapability(spv::Capability::ShaderViewportIndex);
+        // A write the device cannot export was dropped when the output was defined.
+        const bool writes_layer = info.stores.GetAny(IR::Attribute::RenderTargetIndex) &&
+                                  profile.supports_layer_output;
+        const bool writes_viewport_index = info.stores.GetAny(IR::Attribute::ViewportIndex) &&
+                                           profile.supports_viewport_index_output;
+        if (profile.supported_spirv < 0x00010500U) {
+            // ShaderLayer / ShaderViewportIndex are core from SPIR-V 1.5. Below that (the Vulkan
+            // 1.1 tier emits 1.3) both come from VK_EXT_shader_viewport_index_layer.
+            if (writes_layer || writes_viewport_index) {
+                ctx.AddExtension("SPV_EXT_shader_viewport_index_layer");
+                ctx.AddCapability(spv::Capability::ShaderViewportIndexLayerEXT);
+            }
+        } else {
+            if (writes_layer) {
+                ctx.AddCapability(spv::Capability::ShaderLayer);
+            }
+            if (writes_viewport_index) {
+                ctx.AddCapability(spv::Capability::ShaderViewportIndex);
+            }
         }
     } else if (stage == LogicalStage::Geometry &&
                info.stores.GetAny(IR::Attribute::ViewportIndex)) {
@@ -415,7 +429,13 @@ void DefineEntryPoint(const Info& info, EmitContext& ctx, Id main) {
         } else {
             ctx.AddExecutionMode(main, spv::ExecutionMode::OriginUpperLeft);
         }
-        if (info.has_discard) {
+        if (info.has_discard && ctx.profile.supports_demote_to_helper_invocation) {
+#if !defined(LUMEN_GEN4_NATIVE_METAL)
+            if (ctx.profile.supported_spirv < 0x00010600U) {
+                // Demote is core from SPIR-V 1.6; the mid-range tier emits 1.3 or 1.5.
+                ctx.AddExtension("SPV_EXT_demote_to_helper_invocation");
+            }
+#endif
             ctx.AddCapability(spv::Capability::DemoteToHelperInvocation);
         }
         if (info.stores.GetAny(IR::Attribute::Depth)) {
@@ -622,6 +642,11 @@ void SetupInfNanPreserveMode(EmitContext& ctx, const Profile& profile,
 
 void SetupFloatMode(EmitContext& ctx, const Profile& profile, const RuntimeInfo& runtime_info,
                     Id main_func) {
+    if (!profile.supports_float_controls) {
+        // Vulkan 1.1 device without VK_KHR_shader_float_controls: the module may not declare
+        // the extension, so the driver's default float behaviour applies.
+        return;
+    }
     ctx.AddExtension("SPV_KHR_float_controls");
     SetupDenormFlushMode(ctx, profile, runtime_info, main_func);
     SetupRoundingMode(ctx, profile, runtime_info, main_func);

@@ -260,8 +260,14 @@ void EmitSetAttribute(EmitContext& ctx, IR::Attribute attr, Id value, u32 elemen
     case IR::Attribute::PointSize:
         return op_store(ctx.output_point_size);
     case IR::Attribute::RenderTargetIndex:
+        if (!Sirit::ValidId(ctx.output_layer)) {
+            return; // Mid-range tier without layer export: the write is dropped.
+        }
         return op_store(ctx.output_layer);
     case IR::Attribute::ViewportIndex:
+        if (!Sirit::ValidId(ctx.output_viewport_index)) {
+            return; // Mid-range tier without viewport index export: the write is dropped.
+        }
         return op_store(ctx.output_viewport_index);
     case IR::Attribute::Depth:
         return op_store(ctx.frag_depth);

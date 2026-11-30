@@ -593,12 +593,31 @@ void EmitContext::DefineVertexBlock() {
         output_point_size =
             DefineVariable(F32[1], spv::BuiltIn::PointSize, spv::StorageClass::Output);
     }
+    // Geometry shaders may always write Layer / ViewportIndex. Earlier stages need core 1.2
+    // shaderOutputLayer/ViewportIndex or VK_EXT_shader_viewport_index_layer; a mid-range device
+    // with neither drops the write (everything lands on layer / viewport 0) instead of handing
+    // the driver a module it must reject.
+    const bool is_geometry = l_stage == LogicalStage::Geometry;
     if (info.stores.GetAny(IR::Attribute::RenderTargetIndex)) {
-        output_layer = DefineVariable(U32[1], spv::BuiltIn::Layer, spv::StorageClass::Output);
+        if (is_geometry || profile.supports_layer_output) {
+            output_layer = DefineVariable(U32[1], spv::BuiltIn::Layer, spv::StorageClass::Output);
+        } else {
+            LOG_WARNING(Render_Recompiler,
+                        "Shader {:#x} writes the render target index, which this device cannot "
+                        "export from a {} stage; the write is dropped",
+                        info.pgm_hash, stage);
+        }
     }
     if (info.stores.GetAny(IR::Attribute::ViewportIndex)) {
-        output_viewport_index =
-            DefineVariable(U32[1], spv::BuiltIn::ViewportIndex, spv::StorageClass::Output);
+        if (is_geometry || profile.supports_viewport_index_output) {
+            output_viewport_index =
+                DefineVariable(U32[1], spv::BuiltIn::ViewportIndex, spv::StorageClass::Output);
+        } else {
+            LOG_WARNING(Render_Recompiler,
+                        "Shader {:#x} writes the viewport index, which this device cannot "
+                        "export from a {} stage; the write is dropped",
+                        info.pgm_hash, stage);
+        }
     }
 }
 
@@ -779,7 +798,9 @@ void EmitContext::DefinePushDataBlock() {
     MemberDecorate(struct_type, PushData::BufOffsetIndex + 2, spv::Decoration::Offset, 112U);
     push_data_block = DefineVar(struct_type, spv::StorageClass::PushConstant);
     Name(push_data_block, "push_data");
-    interfaces.push_back(push_data_block);
+    if (ListsNonIoInterfaces()) {
+        interfaces.push_back(push_data_block);
+    }
 }
 
 EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_storage, bool is_written, u32 elem_shift,
@@ -787,6 +808,10 @@ EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_storage, bool is_writte
     // Arithmetic Int8/Int16 support does not imply narrow uniform-buffer
     // storage. Request only the capability of this emitted buffer class.
     if (data_type.value == U8.value) {
+        if (profile.supported_spirv < 0x00010500U) {
+            // 8-bit storage is core from SPIR-V 1.5; the Vulkan 1.1 tier emits 1.3.
+            AddExtension("SPV_KHR_8bit_storage");
+        }
         AddCapability(is_storage ? spv::Capability::StorageBuffer8BitAccess
                                  : spv::Capability::UniformAndStorageBuffer8BitAccess);
     } else if (data_type.value == U16.value) {
@@ -838,7 +863,9 @@ EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_storage, bool is_writte
         Name(id, fmt::format("{}_{}", is_storage ? "ssbo" : "ubo", binding.buffer));
         break;
     }
-    interfaces.push_back(id);
+    if (ListsNonIoInterfaces()) {
+        interfaces.push_back(id);
+    }
     return {id, pointer_type};
 };
 
@@ -1040,7 +1067,9 @@ void EmitContext::DefineImagesAndSamplers() {
             .mip_fallback_mode = mip_fallback_mode,
             .is_table = image_desc.table_count != 0,
         });
-        interfaces.push_back(id);
+        if (ListsNonIoInterfaces()) {
+            interfaces.push_back(id);
+        }
     }
     if (std::ranges::any_of(info.images,
                             [](const ImageResource& image) { return image.is_atomic; })) {
@@ -1063,7 +1092,9 @@ void EmitContext::DefineImagesAndSamplers() {
         Decorate(id, spv::Decoration::DescriptorSet, 0U);
         Name(id, fmt::format("{}_{}{}", stage, "samp", samplers.size()));
         samplers.push_back(id);
-        interfaces.push_back(id);
+        if (ListsNonIoInterfaces()) {
+            interfaces.push_back(id);
+        }
     }
 }
 
@@ -1100,7 +1131,9 @@ void EmitContext::DefineSharedMemory() {
         const Id element_pointer = TypePointer(spv::StorageClass::Workgroup, element_type);
         const Id variable = AddGlobalVariable(pointer, spv::StorageClass::Workgroup);
         Name(variable, name);
-        interfaces.push_back(variable);
+        if (ListsNonIoInterfaces()) {
+            interfaces.push_back(variable);
+        }
 
         if (num_types > 1) {
             Decorate(array_type, spv::Decoration::ArrayStride, element_size);

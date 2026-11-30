@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <cstddef>
+
 #include "common/types.h"
 
 namespace Shader {
@@ -61,6 +63,23 @@ struct Profile {
     u32 max_clip_distances{8};
     u32 max_cull_distances{8};
     u32 max_combined_clip_and_cull_distances{8};
+
+    // Mid-range tier fields. They must stay last: the pipeline cache compares the bytes of
+    // Profile, and outside the tier it compares only the bytes before them
+    // (MidRangeProfileOffset), so caches saved before they existed stay valid on Vulkan 1.3.
+    /// Mid-range tier: false emits OpKill for discards (no demote-to-helper on the device).
+    bool supports_demote_to_helper_invocation{true};
+    /// Mid-range tier: false means no SPV_KHR_float_controls (VK_KHR_shader_float_controls
+    /// absent on a Vulkan 1.1 device), so no float-control execution modes are emitted.
+    bool supports_float_controls{true};
+    /// Mid-range tier: whether a vertex/tessellation stage may write Layer / ViewportIndex
+    /// (core 1.2 shaderOutputLayer/ViewportIndex or VK_EXT_shader_viewport_index_layer).
+    bool supports_layer_output{true};
+    bool supports_viewport_index_output{true};
 };
+
+/// Size of the Profile prefix that existed before the mid-range tier fields.
+inline constexpr std::size_t MidRangeProfileOffset =
+    offsetof(Profile, supports_demote_to_helper_invocation);
 
 } // namespace Shader

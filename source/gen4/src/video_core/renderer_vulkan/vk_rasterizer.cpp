@@ -17,7 +17,9 @@
 #include "video_core/renderer_vulkan/primitive_expansion.h"
 #include "video_core/renderer_vulkan/readconst_snapshot_diag.h"
 #include "video_core/renderer_vulkan/shared_memory_spill.h"
+#include "video_core/renderer_vulkan/vk_device_profile.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_null_resources.h"
 #include "video_core/renderer_vulkan/mobile_render_target.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/image_cpu_readback.h"
@@ -26,6 +28,7 @@
 
 #include <array>
 #include <bit>
+#include <mutex>
 
 #include <vk_mem_alloc.h>
 #include "video_core/texture_cache/image_view.h"
@@ -527,10 +530,22 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
 
+    // Mid-range tier without VK_KHR_draw_indirect_count: the count entry points are null, so
+    // the draw falls back to max_count records (extra records may draw what the guest skipped).
+    const bool use_count_buffer =
+        count_address != 0 && (!UsingMidRangeTier() || instance.IsDrawIndirectCountSupported());
+    if (count_address != 0 && !use_count_buffer) {
+        static std::once_flag logged;
+        std::call_once(logged, [] {
+            LOG_WARNING(Render_Vulkan, "Indirect draw count unsupported on this device; drawing "
+                                       "the maximum record count instead");
+        });
+    }
+
     if (is_indexed) {
         ASSERT(sizeof(VkDrawIndexedIndirectCommand) == stride);
 
-        if (count_address != 0) {
+        if (use_count_buffer) {
             cmdbuf.drawIndexedIndirectCount(buffer->Handle(), base, count_buffer->Handle(),
                                             count_base, max_count, stride);
         } else {
@@ -539,7 +554,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     } else {
         ASSERT(sizeof(VkDrawIndirectCommand) == stride);
 
-        if (count_address != 0) {
+        if (use_count_buffer) {
             cmdbuf.drawIndirectCount(buffer->Handle(), base, count_buffer->Handle(), count_base,
                                      max_count, stride);
         } else {
@@ -1120,6 +1135,14 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                                           shared_memory_spill_buffer->SizeBytes());
             } else if (instance.IsNullDescriptorSupported()) {
                 buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
+            } else if (const auto* nulls = instance.GetNullResources()) {
+                // Mid-range tier: a zero-filled stand-in, with a separate sink for writes so
+                // stray stores never show up in later unbound reads.
+                const u64 range = is_storage ? NullResources::BufferSize()
+                                             : std::min<u64>(NullResources::BufferSize(),
+                                                             instance.UniformMaxSize());
+                buffer_infos.emplace_back(desc.is_written ? nulls->WriteSink() : nulls->Buffer(),
+                                          0, range);
             } else {
                 auto& null_buffer = buffer_cache.GetBuffer(VideoCore::NULL_BUFFER_ID);
                 buffer_infos.emplace_back(null_buffer.Handle(), 0, VK_WHOLE_SIZE);
@@ -1256,7 +1279,12 @@ void Rasterizer::BindImageTable(const Shader::Info& stage,
                                         image_desc.is_array, [this](VAddr address, u64 size) {
                                             return IsMapped(address, size);
                                         })) {
-            image_bindings.emplace_back(std::piecewise_construct, std::tuple{}, std::tuple{});
+            auto& [null_id, null_desc] =
+                image_bindings.emplace_back(std::piecewise_construct, std::tuple{}, std::tuple{});
+            if (instance.GetNullResources()) {
+                // Mid-range tier: the stand-in view must match the declared dimensionality.
+                null_desc.view_info.type = image_desc.GetHostViewType(representative);
+            }
             continue;
         }
         auto& [image_id, desc] = image_bindings.emplace_back(
@@ -1307,8 +1335,17 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                           tsharp.Address(), u32(tsharp.pitch), u32(tsharp.width),
                           u32(tsharp.GetDataFmt()), u32(tsharp.GetNumberFmt()));
             }
-            AppendNullImageBindings(image_desc, image_desc.NumBindings(stage), image_bindings,
+            const u32 num_null_bindings = image_desc.NumBindings(stage);
+            AppendNullImageBindings(image_desc, num_null_bindings, image_bindings,
                                     image_descriptor_array_sizes);
+            if (instance.GetNullResources()) {
+                // Mid-range tier: the stand-in view must match the declared dimensionality.
+                const auto declared_type = image_desc.GetHostViewType(tsharp);
+                for (size_t i = image_bindings.size() - num_null_bindings;
+                     i < image_bindings.size(); ++i) {
+                    image_bindings[i].second.view_info.type = declared_type;
+                }
+            }
             continue;
         }
 
@@ -1353,6 +1390,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
         if (!image_id) {
             if (instance.IsNullDescriptorSupported()) {
                 image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+            } else if (const auto* nulls = instance.GetNullResources()) {
+                // Mid-range tier: zero-filled view of the declared type, kept in GENERAL.
+                image_infos.emplace_back(VK_NULL_HANDLE,
+                                         nulls->View(desc.view_info.type, is_storage),
+                                         vk::ImageLayout::eGeneral);
             } else {
                 auto& null_image_view = texture_cache.FindTexture(VideoCore::NULL_IMAGE_ID, desc);
                 image_infos.emplace_back(VK_NULL_HANDLE, *null_image_view.image_view,

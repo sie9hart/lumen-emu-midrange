@@ -9,11 +9,10 @@ namespace Shader::Backend::SPIRV {
 
 using Sirit::Id;
 
-constexpr u32 SPIRV_VERSION_1_5 = 0x00010500;
-
 struct QuadRectListEmitter : public Sirit::Module {
-    explicit QuadRectListEmitter(const FragmentRuntimeInfo& fs_info_, u32 used_input_mask_)
-        : Sirit::Module{SPIRV_VERSION_1_5}, fs_info{fs_info_}, used_input_mask{used_input_mask_} {
+    explicit QuadRectListEmitter(const FragmentRuntimeInfo& fs_info_, u32 used_input_mask_,
+                                 u32 spirv_version)
+        : Sirit::Module{spirv_version}, fs_info{fs_info_}, used_input_mask{used_input_mask_} {
         void_id = TypeVoid();
         bool_id = TypeBool();
         float_id = TypeFloat(32);
@@ -321,8 +320,8 @@ private:
 };
 
 std::vector<u32> EmitAuxilaryTessShader(AuxShaderType type, const FragmentRuntimeInfo& fs_info,
-                                      u32 used_input_mask) {
-    QuadRectListEmitter ctx{fs_info, used_input_mask};
+                                      u32 used_input_mask, u32 spirv_version) {
+    QuadRectListEmitter ctx{fs_info, used_input_mask, spirv_version};
     switch (type) {
     case AuxShaderType::RectListTCS:
         ctx.EmitRectListTCS();
