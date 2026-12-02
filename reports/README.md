@@ -6,7 +6,7 @@ files, keys, firmware or system modules.
 
 | Game | Platform | Game version | Title ID | Status | Test device | Build | Date |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| [Rayman Legends](CUSA00069/README.md) | PS4 | `01.00` | `CUSA00069` | 🟡 Reaches levels, 15-18 fps | Infinix Note 40 Pro+ (Dimensity 7020, PowerVR BXM-8-256) | host 0.4.0 | 2 Dec 2026 |
+| [Rayman Legends](CUSA00069/README.md) | PS4 | `01.00` | `CUSA00069` | 🟡 Plays at 480 lines, 35-60 fps | Infinix Note 40 Pro+ (Dimensity 7020, PowerVR BXM-8-256) | host 0.5.0 | 2 Dec 2026 |
 | [SUCCI (homebrew benchmark)](SUCC00001/README.md) | PS4 | `1.00` | `SUCC00001` | 🟠 Boots, menu renders | Infinix Note 40 Pro+ (Dimensity 7020, PowerVR BXM-8-256) | host 0.2.0 | 2 Dec 2026 |
 
 ## Status levels
