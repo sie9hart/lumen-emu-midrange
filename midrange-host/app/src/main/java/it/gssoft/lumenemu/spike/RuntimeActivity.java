@@ -3,6 +3,7 @@ package it.gssoft.lumenemu.spike;
 
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.graphics.Color;
 import android.os.Bundle;
 import android.os.Handler;
@@ -61,6 +62,12 @@ public class RuntimeActivity extends SDLActivity {
     private native boolean nativeImeDialogAccept(long generation, String text, int cursor);
     private native void nativeImeDialogCancel(long generation);
     private native boolean nativeRequestExit();
+    // Ignored until the runtime reports input ready, and while a physical pad is connected.
+    private native void nativeVirtualButton(int button, boolean pressed);
+    private native void nativeVirtualAxis(int axis, int value);
+    private native void nativeResetVirtualController();
+
+    private VirtualPadView padView;
 
     // ---- SDL contract ----
 
@@ -127,6 +134,20 @@ public class RuntimeActivity extends SDLActivity {
         params.addRule(RelativeLayout.ALIGN_PARENT_START);
         mLayout.addView(progressView, params);
 
+        padView = new VirtualPadView(this, new VirtualPadView.Sink() {
+            @Override
+            public void button(int index, boolean pressed) {
+                nativeVirtualButton(index, pressed);
+            }
+
+            @Override
+            public void axis(int axis, int value) {
+                nativeVirtualAxis(axis, value);
+            }
+        });
+        mLayout.addView(padView, new RelativeLayout.LayoutParams(
+                RelativeLayout.LayoutParams.MATCH_PARENT, RelativeLayout.LayoutParams.MATCH_PARENT));
+
         nativeAttachRuntimeUi();
         uiAttached = true;
     }
@@ -148,6 +169,33 @@ public class RuntimeActivity extends SDLActivity {
             }
             Log.i(TAG, "setenv " + name + "=" + value);
             SDLActivity.nativeSetenv(name, value);
+        }
+    }
+
+    /**
+     * SDL asks for FULL_USER for a resizable window, which overrides the manifest and leaves the
+     * 16:9 picture in a portrait strip when the user's rotation is locked. PS4 output is always
+     * landscape: keep either landscape side, whatever the lock says.
+     */
+    @Override
+    public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        // SDL sets the window style around window creation; hide the system bars after it.
+        handler.postDelayed(() -> SDLActivity.setWindowStyle(true), 300);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (mBrokenLibraries) {
+            return;
+        }
+        if (hasFocus) {
+            SDLActivity.setWindowStyle(true);
+        } else if (padView != null) {
+            // A finger held while the window loses focus never sends its UP.
+            padView.releaseAll();
+            nativeResetVirtualController();
         }
     }
 

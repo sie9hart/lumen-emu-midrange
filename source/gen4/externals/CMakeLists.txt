@@ -254,7 +254,12 @@ add_library(Dear_ImGui
 target_include_directories(Dear_ImGui INTERFACE ${LUMEN_GEN4_DEPS_DIR}/dear_imgui/)
 
 # Tracy
-if (CMAKE_BUILD_TYPE STREQUAL "Release")
+if (ANDROID AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+    # Android builds are RelWithDebInfo (FEX refuses Release) and the runtime is dlopen'ed:
+    # Tracy's rpmalloc uses initial-exec TLS, which bionic's dlopen rejects, and an unconnected
+    # profiler keeps queueing zones. Forced like the gen5 side, even over an old cache.
+    set(TRACY_ENABLE OFF CACHE BOOL "" FORCE)
+elseif (CMAKE_BUILD_TYPE STREQUAL "Release")
     option(TRACY_ENABLE "" OFF)
 else()
     option(TRACY_ENABLE "" ON)

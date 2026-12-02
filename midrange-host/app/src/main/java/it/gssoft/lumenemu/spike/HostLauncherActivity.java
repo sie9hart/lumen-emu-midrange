@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
@@ -34,6 +35,10 @@ public final class HostLauncherActivity extends Activity {
     private static final String KEY_FULL_HD = "fullHd";
     private static final String KEY_DIAGNOSTICS = "diagnostics";
     private static final String KEY_ENVIRONMENT = "environment";
+    /** Debug builds only: start this folder right away (adb: am start ... --es <this> <path>). */
+    static final String EXTRA_AUTOSTART_FOLDER = "io.github.sie9hart.ps4midrange.AUTOSTART_FOLDER";
+    /** Debug builds only: KEY=VALUE entries that replace the environment box (am start --esa). */
+    static final String EXTRA_AUTOSTART_ENV = "io.github.sie9hart.ps4midrange.AUTOSTART_ENV";
 
     private EditText folderField;
     private CheckBox ebootOnlyBox;
@@ -103,6 +108,24 @@ public final class HostLauncherActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.addView(column);
         setContentView(scroll);
+        autoStart(getIntent());
+    }
+
+    /** Lets a test run start a folder from adb without tapping through the launcher. */
+    private void autoStart(Intent intent) {
+        if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) == 0 || intent == null) {
+            return;
+        }
+        String folder = intent.getStringExtra(EXTRA_AUTOSTART_FOLDER);
+        if (folder == null || folder.trim().isEmpty()) {
+            return;
+        }
+        folderField.setText(folder.trim());
+        String[] environment = intent.getStringArrayExtra(EXTRA_AUTOSTART_ENV);
+        if (environment != null) {
+            environmentField.setText(String.join("\n", environment));
+        }
+        launch();
     }
 
     @Override
