@@ -18,7 +18,8 @@
 
     <application
         android:label="Silver Horn"
-        android:icon="@android:drawable/sym_def_app_icon"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:hardwareAccelerated="true"
         android:enableOnBackInvokedCallback="false"
