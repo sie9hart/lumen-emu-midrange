@@ -1,6 +1,6 @@
 # Game reports
 
-Every title run on PS4 Mid-range, one folder per title ID. Each folder holds a `README.md` with the
+Every title run on Silver Horn, one folder per title ID. Each folder holds a `README.md` with the
 test details and the screenshots taken during the test. Only screenshots are published: no game
 files, keys, firmware or system modules.
 

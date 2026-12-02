@@ -38,8 +38,8 @@ android {
         minSdk = 33
         targetSdk = 36
         // Bump for every APK that goes to a test: game reports quote these numbers.
-        versionCode = 18
-        versionName = "0.5.0"
+        versionCode = 19
+        versionName = "0.5.1"
         ndk {
             abiFilters += "arm64-v8a"
         }

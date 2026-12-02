@@ -1,6 +1,6 @@
-<h1 align="center">PS4 Mid-range</h1>
+<h1 align="center">Silver Horn</h1>
 
-<p align="center"><strong>A PS4 emulator for mid-range Android phones, by Taurus silver.</strong></p>
+<p align="center"><strong>A PS4 emulator for mid-range Android phones, by Taurus Silver.</strong></p>
 
 <p align="center">
   <a href="#game-reports"><strong>Game reports</strong></a> ·
@@ -10,7 +10,7 @@
 </p>
 
 The Lumen Emu core requires a Vulkan 1.3 device, and its tested phones use Snapdragon/Adreno GPUs
-or, experimentally, Mali through PanVK. PS4 Mid-range runs PS4 software on phones whose GPU only
+or, experimentally, Mali through PanVK. Silver Horn runs PS4 software on phones whose GPU only
 offers **Vulkan 1.1**, starting with the **PowerVR BXM-8-256** in the MediaTek Dimensity 7020.
 
 It is built on the open emulator core of [Lumen Emu](https://github.com/gs-soft-it/lumen-emu)
@@ -88,7 +88,7 @@ The emulator ships no firmware, keys, system modules or games. Use content you o
 
 ## Legal notice
 
-PS4 Mid-range runs only game dumps that you make yourself from games you own, on your own PS4.
+Silver Horn runs only game dumps that you make yourself from games you own, on your own PS4.
 It has no store, no download feature and no PlayStation Network sign-in, and it does not
 decrypt or bypass the protection of store or subscription (PlayStation Plus) content.
 
@@ -100,7 +100,7 @@ made with the author's own dumps, and they publish only screenshots.
 
 ## Credits and licence
 
-PS4 Mid-range is a derivative of [Lumen Emu](https://github.com/gs-soft-it/lumen-emu) by GS-Soft,
+Silver Horn is a derivative of [Lumen Emu](https://github.com/gs-soft-it/lumen-emu) by GS-Soft,
 which builds on [shadPS4](https://github.com/shadps4-emu/shadPS4),
 [shadps4-arm64](https://github.com/zenithblue-oss/shadps4-arm64),
 [Kyty](https://github.com/InoriRus/Kyty), [KytyPS5](https://github.com/KytyPS5/KytyPS5) and

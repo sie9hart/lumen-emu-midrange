@@ -17,7 +17,7 @@
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
 
     <application
-        android:label="PS4 Mid-range"
+        android:label="Silver Horn"
         android:icon="@android:drawable/sym_def_app_icon"
         android:allowBackup="false"
         android:hardwareAccelerated="true"
