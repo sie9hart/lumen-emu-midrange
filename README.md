@@ -1,6 +1,6 @@
 <h1 align="center">PS4 Mid-range</h1>
 
-<p align="center"><strong>A PS4 emulator for mid-range Android phones, by sie9hart.</strong></p>
+<p align="center"><strong>A PS4 emulator for mid-range Android phones, by Taurus silver.</strong></p>
 
 <p align="center">
   <a href="#game-reports"><strong>Game reports</strong></a> ·
