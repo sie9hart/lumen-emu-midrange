@@ -15,6 +15,7 @@
 
 - Boots through the publisher and UbiArt logos, the intro artwork and the level selection, and
   enters levels. Audio plays.
+- Saving works: progress is kept after finishing the first level.
 - Needed `libSceUlt`, a system library the game does not ship. Without it the game asked for two
   4 GiB work areas (an error code read as a size) and crashed. PS4 Mid-range now has its own
   implementation of the pools and mutexes the game uses.
