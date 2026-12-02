@@ -216,6 +216,7 @@ void TextureCache::DownloadImageMemory(ImageId image_id) {
         }
         return;
     }
+    image.SetBackingScaled(false);
     auto& download_buffer = buffer_cache.GetUtilityBuffer(MemoryUsage::Download);
     const u32 download_size = image.info.pitch * image.info.size.height *
                               image.info.resources.layers * (image.info.num_bits / 8);
@@ -542,6 +543,8 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
         } else if (cache_image.info.num_samples == 1 && new_info.props.is_depth &&
                    new_info.num_samples > 1) {
             // Perform a rendering pass to transfer the channels of source as samples in dest.
+            cache_image.SetBackingScaled(false);
+            new_image.SetBackingScaled(false);
             cache_image.Transit(vk::ImageLayout::eShaderReadOnlyOptimal,
                                 vk::AccessFlagBits2::eShaderRead, {});
             new_image.Transit(vk::ImageLayout::eDepthAttachmentOptimal,
@@ -1000,6 +1003,8 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
     LogViewDimensionMismatch(desc, image);
     if (desc.type == BindingType::Storage) {
+        // Storage access addresses texels by guest coordinates.
+        image.SetBackingScaled(false);
         image.flags |= ImageFlagBits::GpuModified;
         if (readback_linear_images && !image.info.props.is_tiled && image.info.guest_address != 0) {
             download_images.emplace(image_id);

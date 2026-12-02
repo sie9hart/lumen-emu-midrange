@@ -174,6 +174,7 @@ void TextureCache::PrepareStencilUnmap(VAddr address, size_t size) {
 void TextureCache::PreserveStencil(Image& image) {
     if (!image.stencil_current || !image.stencil_modified || !HasGuestStencil(image))
         return;
+    image.SetBackingScaled(false);
     const auto plane = image.info.StencilPlane();
     auto* memory = Core::Memory::Instance();
     std::vector<ByteRange> writes;
@@ -238,6 +239,7 @@ void TextureCache::PreserveStencil(Image& image) {
 void TextureCache::RestoreStencil(Image& image) {
     if (image.stencil_current || !HasGuestStencil(image))
         return;
+    image.SetBackingScaled(false);
     const auto plane = image.info.StencilPlane();
     if (Core::Memory::Instance()->GetMappedRangeSize(plane.guest_address, plane.guest_size) !=
         plane.guest_size)

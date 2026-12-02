@@ -402,6 +402,7 @@ void Image::Transit(vk::ImageLayout dst_layout, vk::AccessFlags2 dst_mask,
 
 void Image::Upload(std::span<const vk::BufferImageCopy> upload_copies, vk::Buffer buffer,
                    u64 offset) {
+    SetBackingScaled(false);
     SetBackingSamples(info.num_samples, false);
     scheduler->EndRendering();
 
@@ -457,6 +458,7 @@ void Image::Upload(std::span<const vk::BufferImageCopy> upload_copies, vk::Buffe
 
 void Image::Download(std::span<const vk::BufferImageCopy> download_copies, vk::Buffer buffer,
                      u64 offset, u64 download_size) {
+    SetBackingScaled(false);
     SetBackingSamples(info.num_samples);
     scheduler->EndRendering();
 
@@ -546,6 +548,8 @@ static std::pair<u32, u32> SanitizeCopyLayers(const ImageInfo& src_info, const I
 }
 
 void Image::CopyImage(Image& src_image) {
+    SetBackingScaled(false);
+    src_image.SetBackingScaled(false);
     const auto& src_info = src_image.info;
 
     const u32 num_mips = std::min(src_info.resources.levels, info.resources.levels);
@@ -664,10 +668,27 @@ static ImageBufferCopyPlan MakeImageBufferCopyPlan(const Image& source,
 }
 
 u64 Image::CopyImageBufferSize(const Image& src_image) const {
+    // Sized for the native backings CopyImageWithBuffer switches to.
+    if (IsScaled() || src_image.IsScaled()) {
+        auto source_ci = src_image.backing->image.image_ci;
+        auto destination_ci = backing->image.image_ci;
+        source_ci.extent = vk::Extent3D{src_image.info.size.width, src_image.info.size.height,
+                                        source_ci.extent.depth};
+        destination_ci.extent =
+            vk::Extent3D{info.size.width, info.size.height, destination_ci.extent.depth};
+        source_ci.samples = destination_ci.samples = vk::SampleCountFlagBits::e1;
+        return PlanImageBufferCopy(source_ci,
+                                   src_image.aspect_mask & ~vk::ImageAspectFlagBits::eStencil,
+                                   destination_ci,
+                                   aspect_mask & ~vk::ImageAspectFlagBits::eStencil, 0)
+            .scratch_bytes;
+    }
     return MakeImageBufferCopyPlan(src_image, *this, 0).scratch_bytes;
 }
 
 void Image::CopyImageWithBuffer(Image& src_image, Buffer& buffer, u64 offset) {
+    SetBackingScaled(false);
+    src_image.SetBackingScaled(false);
     const auto plan = MakeImageBufferCopyPlan(src_image, *this, offset);
     if (offset > buffer.SizeBytes() || plan.scratch_bytes > buffer.SizeBytes() - offset) {
         throw std::runtime_error("Image copy scratch does not cover the transfer");
@@ -721,6 +742,8 @@ void Image::CopyImageWithBuffer(Image& src_image, Buffer& buffer, u64 offset) {
 }
 
 void Image::CopyMip(Image& src_image, u32 mip, u32 slice) {
+    SetBackingScaled(false);
+    src_image.SetBackingScaled(false);
     const auto& src_info = src_image.info;
 
     const auto src_block_dim = src_info.BlockDim();
@@ -764,6 +787,8 @@ void Image::CopyMip(Image& src_image, u32 mip, u32 slice) {
 
 void Image::Resolve(Image& src_image, const VideoCore::SubresourceRange& mrt0_range,
                     const VideoCore::SubresourceRange& mrt1_range) {
+    SetBackingScaled(false);
+    src_image.SetBackingScaled(false);
     SetBackingSamples(1, false);
     if (AttachmentFormatSwapEnabled() && src_image.backing->num_samples > 1 &&
         !info.props.is_depth) {
@@ -852,8 +877,10 @@ void Image::SetBackingSamples(u32 num_samples, bool copy_backing) {
     BackingImage* new_backing;
     // Backings are keyed by sample count and format (see SetBackingFormat).
     const vk::Format format = backing->image.image_ci.format;
+    const auto extent = backing->image.image_ci.extent;
     auto it = std::ranges::find_if(backing_images, [&](const BackingImage& candidate) {
-        return candidate.num_samples == num_samples && candidate.image.image_ci.format == format;
+        return candidate.num_samples == num_samples && candidate.image.image_ci.format == format &&
+               candidate.image.image_ci.extent == extent;
     });
     if (it == backing_images.end()) {
         auto new_image_ci = backing->image.image_ci;
@@ -913,7 +940,8 @@ void Image::SetBackingSamples(u32 num_samples, bool copy_backing) {
 
         // Copy between ms and non ms backing images
         blit_helper->CopyBetweenMsImages(
-            info.size.width, info.size.height, new_backing->num_samples, info.pixel_format,
+            BackingExtent().width, BackingExtent().height, new_backing->num_samples,
+            info.pixel_format,
             backing->num_samples > 1, backing->image, new_backing->image);
 
         // Update current layout in tracker to new backings layout
@@ -931,9 +959,11 @@ void Image::SetBackingFormat(vk::Format format) {
     }
     ASSERT_MSG(!info.props.is_depth, "Swapping formats is only valid for color images");
     const u32 num_samples = backing->num_samples;
+    const auto current_extent = backing->image.image_ci.extent;
     BackingImage* new_backing;
     auto it = std::ranges::find_if(backing_images, [&](const BackingImage& candidate) {
-        return candidate.num_samples == num_samples && candidate.image.image_ci.format == format;
+        return candidate.num_samples == num_samples && candidate.image.image_ci.format == format &&
+               candidate.image.image_ci.extent == current_extent;
     });
     if (it == backing_images.end()) {
         auto new_image_ci = backing->image.image_ci;
@@ -1004,13 +1034,135 @@ void Image::SetBackingFormat(vk::Format format) {
             .srcOffset = {0, 0, 0},
             .dstSubresource = layers,
             .dstOffset = {0, 0, 0},
-            .extent = {std::max(info.size.width >> level, 1u),
-                       std::max(info.size.height >> level, 1u),
-                       std::max(info.size.depth >> level, 1u)},
+            .extent = {std::max(current_extent.width >> level, 1u),
+                       std::max(current_extent.height >> level, 1u),
+                       std::max(current_extent.depth >> level, 1u)},
         });
     }
     cmdbuf.copyImage(backing->image, vk::ImageLayout::eTransferSrcOptimal, new_backing->image,
                      vk::ImageLayout::eTransferDstOptimal, regions);
+
+    new_backing->state.layout = vk::ImageLayout::eTransferDstOptimal;
+    new_backing->state.access_mask = vk::AccessFlagBits2::eTransferWrite;
+    new_backing->state.pl_stage = vk::PipelineStageFlagBits2::eTransfer;
+    new_backing->subresource_states.clear();
+    backing = new_backing;
+}
+
+u32 Image::RenderScaleHeight() {
+    static const u32 height = [] {
+        const char* value = std::getenv("LUMEN_RENDER_HEIGHT");
+        const long parsed = value ? std::strtol(value, nullptr, 10) : 0;
+        if (parsed >= 64) {
+            LOG_INFO(Render_Vulkan, "Render scale: targets taller than {} lines are drawn at {}",
+                     parsed, parsed);
+            return static_cast<u32>(parsed);
+        }
+        return 0u;
+    }();
+    return height;
+}
+
+bool Image::CanRenderScaled() const {
+    const u32 cap = RenderScaleHeight();
+    return cap != 0 && backing && info.size.height > cap && info.size.width > 0 &&
+           info.size.depth == 1 && info.type == AmdGpu::ImageType::Color2D &&
+           !info.props.is_volume && !info.props.is_block && info.resources.levels == 1 &&
+           info.resources.layers == 1 && info.num_samples == 1 && backing->num_samples == 1;
+}
+
+void Image::SetBackingScaled(bool scaled) {
+    if (!backing || IsScaled() == scaled || (scaled && !CanRenderScaled())) {
+        return;
+    }
+    vk::Extent3D extent{info.size.width, info.size.height, 1};
+    if (scaled) {
+        const u32 cap = RenderScaleHeight();
+        extent.height = cap;
+        extent.width = std::max<u32>(
+            1u, static_cast<u32>((u64(info.size.width) * cap + info.size.height / 2) /
+                                 info.size.height));
+    }
+    const vk::Format format = backing->image.image_ci.format;
+    const u32 num_samples = backing->num_samples;
+    BackingImage* new_backing;
+    auto it = std::ranges::find_if(backing_images, [&](const BackingImage& candidate) {
+        const auto& ci = candidate.image.image_ci;
+        return candidate.num_samples == num_samples && ci.format == format &&
+               ci.extent.width == extent.width && ci.extent.height == extent.height;
+    });
+    if (it == backing_images.end()) {
+        auto new_image_ci = backing->image.image_ci;
+        new_image_ci.extent = extent;
+        new_backing = &backing_images.emplace_back();
+        new_backing->num_samples = num_samples;
+        new_backing->image = UniqueImage{instance->GetDevice(), instance->GetAllocator()};
+        new_backing->image.Create(new_image_ci);
+        Vulkan::SetObjectName(instance->GetDevice(), new_backing->image.image,
+                              "Image {}x{} {} {:#x} (drawn at {}x{})", info.size.width,
+                              info.size.height, vk::to_string(info.pixel_format),
+                              info.guest_address, extent.width, extent.height);
+    } else {
+        new_backing = std::addressof(*it);
+    }
+
+    scheduler->EndRendering();
+    const vk::Extent2D from = BackingExtent();
+    auto barriers = GetBarriers(vk::ImageLayout::eTransferSrcOptimal,
+                                vk::AccessFlagBits2::eTransferRead,
+                                vk::PipelineStageFlagBits2::eTransfer, std::nullopt);
+    barriers.push_back(vk::ImageMemoryBarrier2{
+        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+        .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .oldLayout = vk::ImageLayout::eUndefined,
+        .newLayout = vk::ImageLayout::eTransferDstOptimal,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = new_backing->image,
+        .subresourceRange{
+            .aspectMask = aspect_mask,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+        },
+    });
+    const auto cmdbuf = scheduler->CommandBuffer();
+    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+        .imageMemoryBarrierCount = static_cast<u32>(barriers.size()),
+        .pImageMemoryBarriers = barriers.data(),
+    });
+
+    // Never-written contents need no copy; otherwise stretch them into the new backing.
+    const bool has_contents = True(flags & ImageFlagBits::GpuModified) ||
+                              False(flags & ImageFlagBits::Dirty);
+    const bool can_blit = instance->IsFormatSupported(
+        format, vk::FormatFeatureFlagBits2::eBlitSrc | vk::FormatFeatureFlagBits2::eBlitDst);
+    if (has_contents && can_blit) {
+        const bool linear =
+            !info.props.is_depth &&
+            instance->IsFormatSupported(format,
+                                        vk::FormatFeatureFlagBits2::eSampledImageFilterLinear);
+        vk::ImageBlit region{};
+        region.srcSubresource = vk::ImageSubresourceLayers{aspect_mask, 0, 0, 1};
+        region.dstSubresource = region.srcSubresource;
+        region.srcOffsets[1] = vk::Offset3D{s32(from.width), s32(from.height), 1};
+        region.dstOffsets[1] = vk::Offset3D{s32(extent.width), s32(extent.height), 1};
+        cmdbuf.blitImage(backing->image, vk::ImageLayout::eTransferSrcOptimal, new_backing->image,
+                         vk::ImageLayout::eTransferDstOptimal, region,
+                         linear ? vk::Filter::eLinear : vk::Filter::eNearest);
+    } else if (has_contents) {
+        static std::atomic<u32> reported{0};
+        if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_WARNING(Render_Vulkan, "Render scale: {} cannot be blitted, {:#x} loses contents",
+                        vk::to_string(format), info.guest_address);
+        }
+    }
+    if (Vulkan::GpuTiming::Enabled()) {
+        Vulkan::GpuTiming::NoteTag("rscale", scaled ? "down" : "up");
+    }
 
     new_backing->state.layout = vk::ImageLayout::eTransferDstOptimal;
     new_backing->state.access_mask = vk::AccessFlagBits2::eTransferWrite;

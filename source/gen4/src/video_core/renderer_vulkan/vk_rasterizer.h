@@ -143,6 +143,10 @@ private:
     friend class SharedMemorySpillContractTest;
 
     const bool mobile_720p;
+    // Render scale of the current pass (backing / guest size) and its drawn extent.
+    float target_scale_x = 1.f;
+    float target_scale_y = 1.f;
+    vk::Extent2D target_extent{};
     const Instance& instance;
     Scheduler& scheduler;
     VideoCore::PageManager page_manager;

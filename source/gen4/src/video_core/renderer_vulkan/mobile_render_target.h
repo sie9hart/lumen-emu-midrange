@@ -18,4 +18,8 @@ inline bool UseMobile720p() {
 
 void ScaleMobileViewportScissors(Viewports& viewports, Scissors& scissors, float scale);
 
+/// Render scale: maps guest viewports and scissors onto a pass drawn at scale_x/scale_y.
+void ScaleViewportScissors(Viewports& viewports, Scissors& scissors, float scale_x,
+                           float scale_y, u32 limit_width, u32 limit_height);
+
 } // namespace Vulkan

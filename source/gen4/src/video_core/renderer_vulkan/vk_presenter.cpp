@@ -676,6 +676,7 @@ static void QueueFrameLedgerImage(const Instance& instance, Scheduler& scheduler
         drop("image_allocation_failed");
         return;
     }
+    image.SetBackingScaled(false);
     const auto cmdbuf = scheduler.CommandBuffer();
     image.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {}, cmdbuf);
     vk::ImageMemoryBarrier2 barrier{
@@ -1032,6 +1033,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         auto& readback = pending_screenshots.back();
 
         // Capture the guest output before any host-side scaling (FSR/PP) is applied.
+        image.SetBackingScaled(false);
         image.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
                       cmdbuf);
         CopyImageToReadback(cmdbuf, image.GetImage(), vk::ImageLayout::eTransferSrcOptimal,

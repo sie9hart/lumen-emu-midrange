@@ -157,6 +157,21 @@ struct Image {
     /// view's format first. On PowerVR only; LUMEN_RT_FORMAT_SWAP=0/1 overrides.
     void MatchBackingToAttachmentView(vk::Format view_format);
 
+    /// Mid-range render scale (LUMEN_RENDER_HEIGHT=N, 0 = off): a render target taller than N
+    /// lines is drawn into a backing N lines tall with the same aspect. Sampling uses normalized
+    /// coordinates, so it reads either backing. Transfers, storage bindings and anything else
+    /// that addresses texels by guest size switch back to the native backing first.
+    static u32 RenderScaleHeight();
+    bool CanRenderScaled() const;
+    bool IsScaled() const {
+        return backing && (backing->image.image_ci.extent.width != info.size.width ||
+                           backing->image.image_ci.extent.height != info.size.height);
+    }
+    vk::Extent2D BackingExtent() const {
+        return {backing->image.image_ci.extent.width, backing->image.image_ci.extent.height};
+    }
+    void SetBackingScaled(bool scaled);
+
 public:
     const Vulkan::Instance* instance;
     Vulkan::Scheduler* scheduler;

@@ -1639,6 +1639,37 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
     state.height = instance.GetMaxFramebufferHeight();
     state.num_layers = std::numeric_limits<u16>::max();
     state.num_color_attachments = std::bit_width(key.mrt_mask);
+
+    // Render scale: a pass draws all its attachments scaled or none of them.
+    bool scaled = VideoCore::Image::RenderScaleHeight() != 0;
+    if (scaled) {
+        bool any_scalable = false;
+        std::optional<bool> pinned; // an attachment also sampled by this draw keeps its backing
+        const auto consider = [&](VideoCore::ImageId id, bool multisampled) {
+            if (!id) {
+                return;
+            }
+            const auto& candidate = texture_cache.GetImage(id);
+            if (candidate.binding.is_bound) {
+                pinned = candidate.IsScaled();
+            }
+            if (multisampled || !candidate.CanRenderScaled()) {
+                scaled = false;
+            } else {
+                any_scalable = true;
+            }
+        };
+        for (u32 cb = 0; cb < state.num_color_attachments; ++cb) {
+            consider(cb_descs[cb].first, key.color_samples[cb] > 1);
+        }
+        consider(db_desc.first, false);
+        scaled = scaled && any_scalable;
+        if (pinned) {
+            scaled = *pinned;
+        }
+    }
+    target_scale_x = target_scale_y = 1.f;
+
     for (auto cb = 0u; cb < state.num_color_attachments; ++cb) {
         auto& [image_id, desc] = cb_descs[cb];
         if (!image_id) {
@@ -1651,6 +1682,9 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
             image = &texture_cache.GetImage(image_id);
         }
         texture_cache.UpdateImage(image_id);
+        if (!image->binding.is_bound) {
+            image->SetBackingScaled(scaled);
+        }
         image->SetBackingSamples(key.color_samples[cb]);
         image->MatchBackingToAttachmentView(desc.view_info.format);
         const auto& image_view = texture_cache.FindRenderTarget(image_id, desc);
@@ -1676,8 +1710,13 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
                            desc.view_info.range);
         }
 
-        state.width = std::min<u32>(state.width, std::max(image->info.size.width >> mip, 1u));
-        state.height = std::min<u32>(state.height, std::max(image->info.size.height >> mip, 1u));
+        const auto drawn = image->BackingExtent();
+        state.width = std::min<u32>(state.width, std::max(drawn.width >> mip, 1u));
+        state.height = std::min<u32>(state.height, std::max(drawn.height >> mip, 1u));
+        if (image->IsScaled()) {
+            target_scale_x = float(drawn.width) / float(image->info.size.width);
+            target_scale_y = float(drawn.height) / float(image->info.size.height);
+        }
         state.num_layers = std::min<u32>(state.num_layers, image_view.info.range.extent.layers);
 
         const auto clear_value =
@@ -1699,6 +1738,9 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
     if (auto image_id = db_desc.first; image_id) {
         auto& desc = db_desc.second;
         const auto htile_address = regs.depth_htile_data_base.GetAddress();
+        if (auto& depth_image = texture_cache.GetImage(image_id); !depth_image.binding.is_bound) {
+            depth_image.SetBackingScaled(scaled);
+        }
         const auto& image_view = texture_cache.FindDepthTarget(image_id, desc);
         auto& image = texture_cache.GetImage(image_id);
 
@@ -1756,8 +1798,13 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         }
         image.Transit(new_layout, access, desc.view_info.range);
 
-        state.width = std::min<u32>(state.width, image.info.size.width);
-        state.height = std::min<u32>(state.height, image.info.size.height);
+        const auto drawn = image.BackingExtent();
+        state.width = std::min<u32>(state.width, drawn.width);
+        state.height = std::min<u32>(state.height, drawn.height);
+        if (image.IsScaled()) {
+            target_scale_x = float(drawn.width) / float(image.info.size.width);
+            target_scale_y = float(drawn.height) / float(image.info.size.height);
+        }
         state.num_layers = std::min<u32>(state.num_layers, image_view.info.range.extent.layers);
 
         auto& attachment = state.depth_stencil_attachment;
@@ -1829,6 +1876,8 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
     sub_range.base.layer = liverpool->regs.depth_view.slice_start;
     sub_range.extent.layers = liverpool->regs.depth_view.NumSlices() - sub_range.base.layer;
 
+    read_image.SetBackingScaled(false);
+    write_image.SetBackingScaled(false);
     ScopeMarkerBegin(fmt::format(
         "DepthStencilCopy:DR={:#x}:SR={:#x}:DW={:#x}:SW={:#x}", regs.depth_buffer.DepthAddress(),
         regs.depth_buffer.StencilAddress(), regs.depth_buffer.DepthWriteAddress(),
@@ -2152,7 +2201,10 @@ void Rasterizer::UpdateViewportScissorState(float scale) const {
     }
 
     auto& dynamic_state = scheduler.GetDynamicState();
-    if (scale != 1.f) {
+    if (target_scale_x != 1.f || target_scale_y != 1.f) {
+        ScaleViewportScissors(viewports, scissors, target_scale_x, target_scale_y,
+                              target_extent.width, target_extent.height);
+    } else if (scale != 1.f) {
         ScaleMobileViewportScissors(viewports, scissors, scale);
     }
     dynamic_state.SetViewports(viewports);

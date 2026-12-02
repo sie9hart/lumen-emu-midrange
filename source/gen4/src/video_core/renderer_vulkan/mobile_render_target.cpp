@@ -97,9 +97,13 @@ bool CanScaleDraw(const GraphicsPipeline& pipeline) {
 } // namespace
 
 void Rasterizer::BeginGuestDraw(const GraphicsPipeline* pipeline, bool is_indexed, RenderState& state) {
+    // Fragment shaders see FragCoord in guest pixels when the pass is drawn scaled.
+    push_data.frag_scale_x = 1.f / target_scale_x;
+    push_data.frag_scale_y = 1.f / target_scale_y;
+    target_extent = vk::Extent2D{state.width, state.height};
     pipeline->BindResources(set_writes, buffer_barriers, push_data);
     float scale = 1.f;
-    if (mobile_720p && state.height > MobileVideoMode::Height720p && state.width * 9u == state.height * 16u &&
+    if (mobile_720p && target_scale_x == 1.f && target_scale_y == 1.f && state.height > MobileVideoMode::Height720p && state.width * 9u == state.height * 16u &&
         state.num_color_attachments == 1 && cb_descs[0].first && !state.depth_stencil_attachment.image_view &&
         !attachment_feedback_loop && CanScaleDraw(*pipeline)) {
         const auto& [id, desc] = cb_descs[0];
@@ -168,6 +172,29 @@ void Scheduler::PublishMobileColorTarget() {
     current_cmdbuf.blitImage(mobile_target->image, src, destination, dst, copy, vk::Filter::eNearest);
     const auto barrier = ColorBarrier(destination, dst, Attachment);
     current_cmdbuf.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+}
+
+void ScaleViewportScissors(Viewports& viewports, Scissors& scissors, float scale_x,
+                           float scale_y, u32 limit_width, u32 limit_height) {
+    for (auto& vp : viewports) {
+        vp.x *= scale_x;
+        vp.y *= scale_y;
+        vp.width *= scale_x;
+        vp.height *= scale_y;
+    }
+    // Include a raster pixel exactly when its center lies in the guest scissor.
+    const auto edge = [](s64 value, double scale, u32 limit) {
+        return static_cast<s32>(
+            std::clamp(std::ceil(value * scale - 0.5), 0., static_cast<double>(limit)));
+    };
+    for (auto& rect : scissors) {
+        const auto left = edge(rect.offset.x, scale_x, limit_width);
+        const auto top = edge(rect.offset.y, scale_y, limit_height);
+        const auto right = edge(s64(rect.offset.x) + rect.extent.width, scale_x, limit_width);
+        const auto bottom = edge(s64(rect.offset.y) + rect.extent.height, scale_y, limit_height);
+        rect = vk::Rect2D{{left, top}, {u32(std::max(right - left, 0)),
+                                        u32(std::max(bottom - top, 0))}};
+    }
 }
 
 void ScaleMobileViewportScissors(Viewports& viewports, Scissors& scissors, float scale) {

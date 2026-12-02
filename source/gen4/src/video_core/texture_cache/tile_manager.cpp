@@ -765,6 +765,7 @@ bool TileManager::TryDetileUpload(Image& image, std::span<const vk::BufferImageC
     scheduler.BeginReadback();
     SCOPE_EXIT { scheduler.EndReadback(); };
     scheduler.EndRendering();
+    image.SetBackingScaled(false);
     image.SetBackingSamples(info.num_samples, false);
     vk::Buffer scratch;
     std::optional<ScratchBuffer> owned;

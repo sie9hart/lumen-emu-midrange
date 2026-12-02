@@ -19,7 +19,7 @@ namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
 // Old buffer ownership could compile stale code while retaining its metadata
 // hash. Resource specialization alone cannot reject those persisted modules.
-static constexpr u32 ShaderBinaryVersion = 11u;
+static constexpr u32 ShaderBinaryVersion = 12u;
 static constexpr u32 ShaderMetaVersion = 15u;
 static constexpr u32 SamplerImagesVersion = 15u;
 static constexpr u32 SamplerUsageVersion = 14u;
