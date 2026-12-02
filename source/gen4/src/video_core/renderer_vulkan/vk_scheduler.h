@@ -7,6 +7,8 @@
 #include <mutex>
 #include <thread>
 #include <queue>
+#include <source_location>
+#include <array>
 
 #include "common/unique_function.h"
 #include "video_core/amdgpu/regs_color.h"
@@ -370,7 +372,7 @@ public:
     void Flush();
 
     /// Sends the current execution context to the GPU and waits for it to complete.
-    void Finish();
+    void Finish(std::source_location caller = std::source_location::current());
 
     /// Waits for the given tick to trigger on the GPU.
     void Wait(u64 tick);
@@ -398,7 +400,7 @@ public:
     bool TryScaleColorPass(RenderState& state, vk::Image target, vk::Format format);
 
     /// Ends current rendering scope.
-    void EndRendering();
+    void EndRendering(std::source_location caller = std::source_location::current());
 
     /// Returns the current render state.
     const RenderState& GetRenderState() const {
@@ -461,6 +463,9 @@ private:
 
     void SubmitExecution(SubmitInfo& info);
 
+    /// LUMEN_GPU_TIMING: adds the GPU time of finished command buffers.
+    void HarvestTimings();
+
     void PriorityPendingOpsThread(std::stop_token stoken);
 
 private:
@@ -488,6 +493,21 @@ private:
     bool is_rendering = false;
     RenderPassPairing render_pass_pairing;
     u32 pending_commands{};
+    // LUMEN_GPU_TIMING: a begin/end timestamp pair per command buffer, in a ring.
+    static constexpr u32 TIMING_SLOTS = 64;
+    vk::QueryPool timing_pool{};
+    std::array<u64, TIMING_SLOTS> timing_ticks{};
+    u32 timing_next{};
+    u32 timing_current{};
+    double timing_period_ns{};
+    vk::ImageView timing_last_ended{}; // colour target of the last pass that ended
+    // Without timestamps (PowerVR graphics queue): a thread waits for each submit to complete
+    // and counts busy time as completion minus max(submit time, previous completion).
+    void CompletionWatcher(std::stop_token stoken);
+    std::mutex watch_mutex;
+    std::condition_variable_any watch_cv;
+    std::queue<std::pair<u64, u64>> watch_queue; // (tick, submit ns)
+    std::jthread watch_thread;
     tracy::VkCtxScope* profiler_scope{};
 };
 

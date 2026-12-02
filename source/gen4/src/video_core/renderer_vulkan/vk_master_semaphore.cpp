@@ -5,6 +5,8 @@
 #include <cstdio>
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
+#include "video_core/renderer_vulkan/vk_gpu_timing.h"
+#include <chrono>
 
 #include "common/assert.h"
 
@@ -65,10 +67,21 @@ void MasterSemaphore::Wait(u64 tick) {
         .pValues = &tick,
     };
 
+    const bool timed = GpuTiming::Enabled();
+    const auto start = timed ? std::chrono::steady_clock::now()
+                             : std::chrono::steady_clock::time_point{};
     vk::Result result;
     do {
         result = instance.GetDevice().waitSemaphores(&wait_info, WAIT_TIMEOUT);
     } while (result == vk::Result::eTimeout);
+    if (timed) {
+        GpuTiming::Get().waits.fetch_add(1, std::memory_order_relaxed);
+        GpuTiming::Get().cpu_wait_ns.fetch_add(
+            static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - start)
+                                 .count()),
+            std::memory_order_relaxed);
+    }
     Check<"wait for master semaphore">(result);
     Refresh();
 }

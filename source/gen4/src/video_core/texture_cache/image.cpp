@@ -13,6 +13,8 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
+#include "video_core/renderer_vulkan/vk_gpu_timing.h"
+#include <cstdio>
 #include "video_core/texture_cache/image_copy_plan.h"
 #include "video_core/buffer_cache/buffer.h"
 
@@ -368,6 +370,26 @@ void Image::Transit(vk::ImageLayout dst_layout, vk::AccessFlags2 dst_mask,
     }
 
     if (!cmdbuf) {
+        if (Vulkan::GpuTiming::Enabled()) {
+            const auto name = [](vk::ImageLayout layout) {
+                switch (layout) {
+                case vk::ImageLayout::eUndefined: return "undef";
+                case vk::ImageLayout::eGeneral: return "general";
+                case vk::ImageLayout::eColorAttachmentOptimal: return "color";
+                case vk::ImageLayout::eDepthStencilAttachmentOptimal: return "depth";
+                case vk::ImageLayout::eDepthStencilReadOnlyOptimal: return "depthro";
+                case vk::ImageLayout::eShaderReadOnlyOptimal: return "sampled";
+                case vk::ImageLayout::eTransferSrcOptimal: return "xfersrc";
+                case vk::ImageLayout::eTransferDstOptimal: return "xferdst";
+                default: return "other";
+                }
+            };
+            char tag[64];
+            std::snprintf(tag, sizeof(tag), "%s>%s%s", name(barriers[0].oldLayout),
+                          name(barriers[0].newLayout),
+                          barriers[0].oldLayout == barriers[0].newLayout ? "(access)" : "");
+            Vulkan::GpuTiming::NoteTag("transit", tag);
+        }
         // When using external cmdbuf you are responsible for ending rp.
         scheduler->EndRendering();
         cmdbuf = scheduler->CommandBuffer();

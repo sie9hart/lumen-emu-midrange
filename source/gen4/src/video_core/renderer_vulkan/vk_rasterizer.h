@@ -74,7 +74,7 @@ public:
 
     void CpSync();
     u64 Flush();
-    void Finish();
+    void Finish(std::source_location caller = std::source_location::current());
     void OnSubmit();
 
     void ProcessPendingCpuWrites() {

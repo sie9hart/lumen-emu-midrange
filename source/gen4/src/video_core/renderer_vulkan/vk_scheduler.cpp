@@ -8,6 +8,9 @@
 #include "imgui/renderer/texture_manager.h"
 #include "video_core/renderer_vulkan/render_end_attachment_barrier.h"
 #include "video_core/renderer_vulkan/vk_baked_state.h"
+#include "video_core/renderer_vulkan/vk_gpu_timing.h"
+#include <cstdio>
+#include <cstdlib>
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -25,12 +28,38 @@ Scheduler::Scheduler(const Instance& instance)
 #if TRACY_GPU_ENABLED
     profiler_scope = reinterpret_cast<tracy::VkCtxScope*>(std::malloc(sizeof(tracy::VkCtxScope)));
 #endif
+    if (GpuTiming::Enabled()) {
+        const auto physical = instance.GetPhysicalDevice();
+        const auto props = physical.getProperties();
+        const auto families = physical.getQueueFamilyProperties();
+        const u32 family = instance.GetGraphicsQueueFamilyIndex();
+        const bool supported = family < families.size() && families[family].timestampValidBits > 0;
+        if (supported) {
+            const vk::QueryPoolCreateInfo pool_ci{
+                .queryType = vk::QueryType::eTimestamp,
+                .queryCount = TIMING_SLOTS * 2,
+            };
+            auto [result, pool] = instance.GetDevice().createQueryPool(pool_ci);
+            if (result == vk::Result::eSuccess) {
+                timing_pool = pool;
+                timing_period_ns = props.limits.timestampPeriod;
+            }
+        }
+        LOG_WARNING(Render_Vulkan, "GPU timing {} (timestamp period {} ns)",
+                    timing_pool ? "timestamps" : "completion watcher", timing_period_ns);
+        if (!timing_pool) {
+            watch_thread = std::jthread(std::bind_front(&Scheduler::CompletionWatcher, this));
+        }
+    }
     AllocateWorkerCommandBuffers();
     priority_pending_ops_thread =
         std::jthread(std::bind_front(&Scheduler::PriorityPendingOpsThread, this));
 }
 
 Scheduler::~Scheduler() {
+    if (timing_pool) {
+        instance.GetDevice().destroyQueryPool(timing_pool);
+    }
 #if TRACY_GPU_ENABLED
     std::free(profiler_scope);
 #endif
@@ -43,6 +72,27 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     EndRendering();
     is_rendering = true;
     render_state = new_state;
+    if (GpuTiming::Enabled()) {
+        auto& t = GpuTiming::Get();
+        t.passes.fetch_add(1, std::memory_order_relaxed);
+        for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
+            const auto& cb = render_state.color_attachments[i];
+            if (cb.image_view && !cb.is_clear) {
+                t.color_loads.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        const auto& db = render_state.depth_stencil_attachment;
+        if (db.has_depth && !db.depth_clear) {
+            t.depth_loads.fetch_add(1, std::memory_order_relaxed);
+        }
+        char size[32];
+        std::snprintf(size, sizeof(size), "%ux%u", render_state.width, render_state.height);
+        GpuTiming::NoteTag("pass", size);
+        if (render_state.num_color_attachments > 0 && timing_last_ended &&
+            render_state.color_attachments[0].image_view == timing_last_ended) {
+            t.reopens.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     if (instance.RenderPasses()) {
         BeginRenderPass();
         return;
@@ -103,6 +153,16 @@ void Scheduler::BeginRenderPass() {
     // with the caller's flags, exactly like the dynamic rendering path.
     RenderPassBegin begin{};
     begin.num_colors = render_state.num_color_attachments;
+    // Experiment (LUMEN_DONTCARE_LOAD_MAX_PIXELS=N): passes no larger than N pixels skip loading
+    // their colour targets. Post effects (blur, glow) redraw the whole target, so on a tiler the
+    // load is pure bandwidth. Off by default: a pass that blends onto old content would lose it.
+    static const u64 small_load_limit = [] {
+        const char* value = std::getenv("LUMEN_DONTCARE_LOAD_MAX_PIXELS");
+        return value ? std::strtoull(value, nullptr, 10) : 0ull;
+    }();
+    const bool skip_small_load =
+        small_load_limit != 0 &&
+        u64{render_state.width} * render_state.height <= small_load_limit;
     for (u32 i = 0; i < begin.num_colors; ++i) {
         const auto& cb = render_state.color_attachments[i];
         if (!cb.image_view) {
@@ -116,7 +176,9 @@ void Scheduler::BeginRenderPass() {
             .samples = cb.samples == vk::SampleCountFlagBits{} ? vk::SampleCountFlagBits::e1
                                                                 : cb.samples,
             .layout = cb.image_layout,
-            .load_op = cb.is_clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad,
+            .load_op = cb.is_clear       ? vk::AttachmentLoadOp::eClear
+                       : skip_small_load ? vk::AttachmentLoadOp::eDontCare
+                                         : vk::AttachmentLoadOp::eLoad,
             .store_op = vk::AttachmentStoreOp::eStore,
             .clear = vk::ClearValue{.color = vk::ClearColorValue{.uint32 = cb.clear_value}},
         };
@@ -156,11 +218,17 @@ void Scheduler::BeginRenderPass() {
     render_pass_pairing.OnBegin();
 }
 
-void Scheduler::EndRendering() {
+void Scheduler::EndRendering(std::source_location caller) {
     if (!is_rendering) {
         return;
     }
     is_rendering = false;
+    if (GpuTiming::Enabled()) {
+        GpuTiming::NoteEnd(caller.file_name(), caller.line());
+        timing_last_ended = render_state.num_color_attachments > 0
+                                ? render_state.color_attachments[0].image_view
+                                : vk::ImageView{};
+    }
     if (!instance.RenderPasses()) {
         current_cmdbuf.endRendering();
     } else if (render_pass_pairing.OnEnd()) {
@@ -199,13 +267,24 @@ void Scheduler::Flush() {
     Flush(info);
 }
 
-void Scheduler::Finish() {
+void Scheduler::Finish(std::source_location caller) {
+    const bool timed = GpuTiming::Enabled();
+    const auto start = timed ? std::chrono::steady_clock::now()
+                             : std::chrono::steady_clock::time_point{};
     // When finishing, we need to wait for the submission to have executed on the device.
     const u64 presubmit_tick = CurrentTick();
     SubmitInfo info{};
     SubmitExecution(info);
     Wait(presubmit_tick);
     PopPendingOperations();
+    if (timed) {
+        const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                            std::chrono::steady_clock::now() - start)
+                                            .count());
+        GpuTiming::Get().finishes.fetch_add(1, std::memory_order_relaxed);
+        GpuTiming::Get().finish_ns.fetch_add(ns, std::memory_order_relaxed);
+        GpuTiming::NoteFinish(caller.file_name(), caller.line(), ns);
+    }
 }
 
 void Scheduler::Wait(u64 tick) {
@@ -265,6 +344,15 @@ void Scheduler::AllocateWorkerCommandBuffers() {
     // Invalidate dynamic state so it gets applied to the new command buffer.
     dynamic_state.Invalidate();
 
+    if (timing_pool) {
+        timing_current = timing_next;
+        timing_next = (timing_next + 1) % TIMING_SLOTS;
+        timing_ticks[timing_current] = 0;
+        current_cmdbuf.resetQueryPool(timing_pool, timing_current * 2, 2);
+        current_cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, timing_pool,
+                                      timing_current * 2);
+    }
+
 #if TRACY_GPU_ENABLED
     auto* profiler_ctx = instance.GetProfilerContext();
     if (profiler_ctx) {
@@ -279,7 +367,17 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     std::scoped_lock lk{submit_mutex};
     const u64 signal_value = master_semaphore.NextTick();
     if (signal_value > MAX_IN_FLIGHT_SUBMISSIONS) {
-        master_semaphore.Wait(signal_value - MAX_IN_FLIGHT_SUBMISSIONS);
+        if (GpuTiming::Enabled()) {
+            const auto start = std::chrono::steady_clock::now();
+            master_semaphore.Wait(signal_value - MAX_IN_FLIGHT_SUBMISSIONS);
+            GpuTiming::Get().inflight_wait_ns.fetch_add(
+                static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - start)
+                                     .count()),
+                std::memory_order_relaxed);
+        } else {
+            master_semaphore.Wait(signal_value - MAX_IN_FLIGHT_SUBMISSIONS);
+        }
     }
 
 #if TRACY_GPU_ENABLED
@@ -291,6 +389,11 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
 #endif
 
     EndRendering();
+    if (timing_pool) {
+        current_cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, timing_pool,
+                                      timing_current * 2 + 1);
+        timing_ticks[timing_current] = signal_value;
+    }
     Check<"end command buffer">(current_cmdbuf.end());
     pending_commands = 0;
 
@@ -323,8 +426,87 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
 
     AllocateWorkerCommandBuffers();
 
+    if (GpuTiming::Enabled()) {
+        GpuTiming::Get().submits.fetch_add(1, std::memory_order_relaxed);
+        if (!timing_pool && watch_thread.joinable()) {
+            const u64 now = static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+            {
+                std::scoped_lock lock{watch_mutex};
+                watch_queue.emplace(signal_value, now);
+            }
+            watch_cv.notify_one();
+        }
+        HarvestTimings();
+        GpuTiming::MaybeReport();
+    }
+
     // Apply pending operations
     PopPendingOperations();
+}
+
+void Scheduler::CompletionWatcher(std::stop_token stoken) {
+    Common::SetCurrentThreadName("Lumen:GpuTiming");
+    const auto device = instance.GetDevice();
+    u64 last_done = 0;
+    while (!stoken.stop_requested()) {
+        std::pair<u64, u64> item;
+        {
+            std::unique_lock lock{watch_mutex};
+            watch_cv.wait(lock, stoken, [this] { return !watch_queue.empty(); });
+            if (stoken.stop_requested()) {
+                return;
+            }
+            item = watch_queue.front();
+            watch_queue.pop();
+        }
+        const vk::Semaphore semaphore = master_semaphore.Handle();
+        const vk::SemaphoreWaitInfo wait_info{
+            .semaphoreCount = 1,
+            .pSemaphores = &semaphore,
+            .pValues = &item.first,
+        };
+        vk::Result result;
+        do {
+            result = device.waitSemaphores(&wait_info, 100'000'000);
+        } while (result == vk::Result::eTimeout && !stoken.stop_requested());
+        if (result != vk::Result::eSuccess) {
+            continue;
+        }
+        const u64 done = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::steady_clock::now().time_since_epoch())
+                                              .count());
+        const u64 began = std::max(item.second, last_done);
+        if (done > began) {
+            GpuTiming::Get().gpu_busy_ns.fetch_add(done - began, std::memory_order_relaxed);
+        }
+        last_done = done;
+    }
+}
+
+void Scheduler::HarvestTimings() {
+    if (!timing_pool) {
+        return;
+    }
+    const auto device = instance.GetDevice();
+    for (u32 slot = 0; slot < TIMING_SLOTS; ++slot) {
+        const u64 tick = timing_ticks[slot];
+        if (tick == 0 || slot == timing_current || !master_semaphore.IsFree(tick)) {
+            continue;
+        }
+        timing_ticks[slot] = 0;
+        u64 stamps[2]{};
+        const auto result = device.getQueryPoolResults(timing_pool, slot * 2, 2, sizeof(stamps),
+                                                       stamps, sizeof(u64),
+                                                       vk::QueryResultFlagBits::e64);
+        if (result == vk::Result::eSuccess && stamps[1] > stamps[0]) {
+            GpuTiming::Get().gpu_busy_ns.fetch_add(
+                static_cast<u64>(static_cast<double>(stamps[1] - stamps[0]) * timing_period_ns),
+                std::memory_order_relaxed);
+        }
+    }
 }
 
 void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {

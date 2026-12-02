@@ -835,8 +835,8 @@ u64 Rasterizer::Flush() {
     return current_tick;
 }
 
-void Rasterizer::Finish() {
-    scheduler.Finish();
+void Rasterizer::Finish(std::source_location caller) {
+    scheduler.Finish(caller);
 }
 
 void Rasterizer::OnSubmit() {
