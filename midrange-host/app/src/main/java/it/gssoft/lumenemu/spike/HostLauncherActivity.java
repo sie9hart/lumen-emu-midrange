@@ -108,7 +108,11 @@ public final class HostLauncherActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.addView(column);
         setContentView(scroll);
-        autoStart(getIntent());
+        // Only on a fresh start: when the runtime process dies, Android recreates this activity
+        // with the same intent, and starting again would loop crash -> relaunch.
+        if (savedInstanceState == null) {
+            autoStart(getIntent());
+        }
     }
 
     /** Lets a test run start a folder from adb without tapping through the launcher. */
@@ -120,6 +124,9 @@ public final class HostLauncherActivity extends Activity {
         if (folder == null || folder.trim().isEmpty()) {
             return;
         }
+        // Consume the request so a recreated or re-delivered intent cannot start it twice.
+        intent.removeExtra(EXTRA_AUTOSTART_FOLDER);
+        setIntent(intent);
         folderField.setText(folder.trim());
         String[] environment = intent.getStringArrayExtra(EXTRA_AUTOSTART_ENV);
         if (environment != null) {

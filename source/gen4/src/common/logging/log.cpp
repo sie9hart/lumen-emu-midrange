@@ -69,6 +69,7 @@ std::unordered_map<std::string_view, std::shared_ptr<spdlog::logger>> ALL_LOGGER
     {Class::Lib_DiscMap, nullptr},
     {Class::Lib_ErrorDialog, nullptr},
     {Class::Lib_Fiber, nullptr},
+    {Class::Lib_Ult, nullptr},
     {Class::Lib_Font, nullptr},
     {Class::Lib_FontFt, nullptr},
     {Class::Lib_GameLiveStreaming, nullptr},

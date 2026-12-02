@@ -107,6 +107,7 @@ void Liverpool::ProcessCommands() {
 
 void Liverpool::Process(std::stop_token stoken) {
     Common::SetCurrentThreadName("Lumen:GpuCommandProcessor");
+    Common::PinCurrentThreadToFastCores();
     gpu_id = std::this_thread::get_id();
 
     while (!stoken.stop_requested()) {

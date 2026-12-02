@@ -42,6 +42,7 @@ constexpr auto Lib_ContentExport = "Lib.ContentExport";             ///< The Lib
 constexpr auto Lib_DiscMap = "Lib.DiscMap";                         ///< The LibSceDiscMap implementation.
 constexpr auto Lib_ErrorDialog = "Lib.ErrorDialog";                 ///< The LibSceErrorDialog implementation.
 constexpr auto Lib_Fiber = "Lib.Fiber";                             ///< The LibSceFiber implementation.
+constexpr auto Lib_Ult = "Lib.Ult";                                 ///< The LibSceUlt implementation.
 constexpr auto Lib_Font = "Lib.Font";                               ///< The libSceFont implementation.
 constexpr auto Lib_FontFt = "Lib.FontFt";                           ///< The libSceFontFt implementation.
 constexpr auto Lib_GameLiveStreaming = "Lib.GameLiveStreaming";     ///< The LibSceGameLiveStreaming implementation

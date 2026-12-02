@@ -8,8 +8,10 @@ plugins {
 
 fun prop(name: String): String = (findProperty(name) as String?)?.trim().orEmpty()
 
-val lumenBuildDir = prop("lumen.buildDir")
-val lumenNdkDir = prop("lumen.ndkDir")
+// Defaults follow tools/midrange-build (paths under the build user's home); -P overrides them.
+val userHome: String = System.getProperty("user.home")
+val lumenBuildDir = prop("lumen.buildDir").ifEmpty { "$userHome/lumen-build/android-arm64" }
+val lumenNdkDir = prop("lumen.ndkDir").ifEmpty { "$userHome/ndk/29.0.14206865" }
 val gen4Library = prop("lumen.gen4Library").ifEmpty {
     "$lumenBuildDir/gen4-stage/arm64-v8a/liblumen_android_gen4.so"
 }
@@ -19,7 +21,8 @@ val documentsLibrary = prop("lumen.documentsLibrary").ifEmpty {
 val cxxSharedLibrary = prop("lumen.cxxSharedLibrary").ifEmpty {
     "$lumenNdkDir/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
 }
-val sdl3JavaDir = "${prop("lumen.sdl3Dir")}/android-project/app/src/main/java/org/libsdl/app"
+val sdl3Dir = prop("lumen.sdl3Dir").ifEmpty { "$userHome/lumen-deps/gen4/sources/sdl3" }
+val sdl3JavaDir = "$sdl3Dir/android-project/app/src/main/java/org/libsdl/app"
 
 android {
     namespace = "it.gssoft.lumenemu.spike"
@@ -34,8 +37,9 @@ android {
         // API 33: the FEX runtime needs native ELF TLS (android/app/src/main/cpp/CMakeLists.txt:14).
         minSdk = 33
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        // Bump for every APK that goes to a test: game reports quote these numbers.
+        versionCode = 12
+        versionName = "0.4.0"
         ndk {
             abiFilters += "arm64-v8a"
         }

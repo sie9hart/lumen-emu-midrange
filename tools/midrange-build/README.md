@@ -8,7 +8,8 @@ Order, all from WSL with the fork cloned at `~/lumen-mr`:
    installed to `~/lumen-ffmpeg-work/install`.
 3. `configure.sh`: the parent build in `~/lumen-build/android-arm64`.
    - RelWithDebInfo is required for Android FEX.
-   - `KYTY_GLSLANG_VALIDATOR` must point at a glslang binary.
+   - `KYTY_GLSLANG_VALIDATOR` must point at a glslang binary: set `GLSLANG_VALIDATOR`, or have
+     `glslangValidator` on `PATH`.
 4. `build.sh`: builds FEX and the parent libraries.
    - Pass `-DANDROID_NDK=...`; without it `build_runtime.py` treats the build as Linux.
 5. `build_gen4.sh`: configures and builds the PS4 runtime itself, then stages `liblumen_android_gen4.so`.

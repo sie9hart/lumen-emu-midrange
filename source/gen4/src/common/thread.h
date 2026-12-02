@@ -24,6 +24,10 @@ void SetCurrentThreadPriority(ThreadPriority new_priority);
 
 void SetCurrentThreadName(const char* name);
 
+/// Android big.LITTLE: restrict the calling thread to the cores with the highest maximum clock.
+/// For the few threads that bound the frame rate. Off unless LUMEN_PIN_FAST_CORES=1.
+void PinCurrentThreadToFastCores();
+
 void SetThreadName(void* thread, const char* name);
 
 bool AccurateSleep(std::chrono::nanoseconds duration, std::chrono::nanoseconds* remaining,

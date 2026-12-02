@@ -12,6 +12,12 @@
 #include "common/error.h"
 #include "common/logging/log.h"
 #include "common/thread.h"
+#ifdef __ANDROID__
+#include <cstdlib>
+#include <fstream>
+#include <vector>
+#include <sched.h>
+#endif
 #include "ntapi.h"
 #ifdef __APPLE__
 #include <mach/mach.h>
@@ -230,6 +236,45 @@ void SetThreadName(void* thread, const char* name) {
 #endif
 
 #endif
+
+void PinCurrentThreadToFastCores() {
+#ifdef __ANDROID__
+    // Opt-in: on the Dimensity 7020 it did not raise Rayman's in-level frame rate and the owner
+    // found it played worse, so it stays off unless LUMEN_PIN_FAST_CORES=1.
+    if (const char* env = std::getenv("LUMEN_PIN_FAST_CORES"); !env || env[0] != '1') {
+        return;
+    }
+    long best = 0;
+    int online = 0;
+    std::vector<int> fastest;
+    for (int cpu = 0; cpu < CPU_SETSIZE && cpu < 32; ++cpu) {
+        std::ifstream file("/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
+                           "/cpufreq/cpuinfo_max_freq");
+        long khz = 0;
+        if (!(file >> khz)) {
+            continue;
+        }
+        ++online;
+        if (khz > best) {
+            best = khz;
+            fastest.assign(1, cpu);
+        } else if (khz == best) {
+            fastest.push_back(cpu);
+        }
+    }
+    if (fastest.empty() || static_cast<int>(fastest.size()) == online) {
+        return; // unknown or all cores alike: leave it to the scheduler
+    }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (const int cpu : fastest) {
+        CPU_SET(cpu, &set);
+    }
+    if (sched_setaffinity(0, sizeof(set), &set) == 0) {
+        LOG_INFO(Common, "Pinned thread to {} fast core(s) at {} MHz", fastest.size(), best / 1000);
+    }
+#endif
+}
 
 AccurateTimer::AccurateTimer(std::chrono::nanoseconds target_interval)
     : target_interval(target_interval) {}

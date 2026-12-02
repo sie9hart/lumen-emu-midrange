@@ -167,13 +167,13 @@ in `~/.gradle`.
 
 1. Build the native runtime (separately; see the core README, Android section), so that these
    exist:
-   - `/home/mtantawi/lumen-build/android-arm64/gen4-stage/arm64-v8a/liblumen_android_gen4.so`
-   - `/home/mtantawi/lumen-build/android-arm64/liblumen_android_documents.so`
+   - `~/lumen-build/android-arm64/gen4-stage/arm64-v8a/liblumen_android_gen4.so`
+   - `~/lumen-build/android-arm64/liblumen_android_documents.so`
    - `~/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so`
 2. Build the APK:
 
    ```bash
-   cd /mnt/c/Users/hp/Documents/ps4-midrange/host-app
+   cd <checkout>/midrange-host
    bash build-apk.sh                     # -> app/build/outputs/apk/debug/app-debug.apk
    ```
 

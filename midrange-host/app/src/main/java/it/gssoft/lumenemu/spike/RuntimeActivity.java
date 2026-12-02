@@ -13,6 +13,10 @@ import android.os.SystemClock;
 import android.text.InputFilter;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.RelativeLayout;
@@ -66,8 +70,35 @@ public class RuntimeActivity extends SDLActivity {
     private native void nativeVirtualButton(int button, boolean pressed);
     private native void nativeVirtualAxis(int axis, int value);
     private native void nativeResetVirtualController();
+    private native long nativeGetPresentedFrameCount();
+    private native long nativeGetGuestFlipCount();
 
     private VirtualPadView padView;
+    private TextView fpsView;
+    private long lastFlips = -1;
+    private long lastPresented;
+    private long lastSampleAt;
+
+    /** Once a second: frames the game submitted (its real frame rate) and frames shown. */
+    private final Runnable fpsTick = new Runnable() {
+        @Override
+        public void run() {
+            long now = SystemClock.uptimeMillis();
+            long flips = nativeGetGuestFlipCount();
+            long presented = nativeGetPresentedFrameCount();
+            if (lastFlips >= 0 && now > lastSampleAt) {
+                float seconds = (now - lastSampleAt) / 1000f;
+                String text = String.format(java.util.Locale.ROOT, "game %.0f fps · shown %.0f",
+                        (flips - lastFlips) / seconds, (presented - lastPresented) / seconds);
+                fpsView.setText(text);
+                Log.i(TAG, "fps " + text);
+            }
+            lastFlips = flips;
+            lastPresented = presented;
+            lastSampleAt = now;
+            handler.postDelayed(this, 1000);
+        }
+    };
 
     // ---- SDL contract ----
 
@@ -147,6 +178,20 @@ public class RuntimeActivity extends SDLActivity {
         });
         mLayout.addView(padView, new RelativeLayout.LayoutParams(
                 RelativeLayout.LayoutParams.MATCH_PARENT, RelativeLayout.LayoutParams.MATCH_PARENT));
+        watchSystemBars();
+        hideSystemBars();
+
+        fpsView = new TextView(this);
+        fpsView.setTextColor(Color.WHITE);
+        fpsView.setBackgroundColor(0x88000000);
+        fpsView.setPadding(16, 6, 16, 6);
+        fpsView.setTextSize(12);
+        RelativeLayout.LayoutParams fpsParams = new RelativeLayout.LayoutParams(
+                RelativeLayout.LayoutParams.WRAP_CONTENT, RelativeLayout.LayoutParams.WRAP_CONTENT);
+        fpsParams.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
+        fpsParams.addRule(RelativeLayout.CENTER_HORIZONTAL);
+        mLayout.addView(fpsView, fpsParams);
+        handler.postDelayed(fpsTick, 1000);
 
         nativeAttachRuntimeUi();
         uiAttached = true;
@@ -181,8 +226,42 @@ public class RuntimeActivity extends SDLActivity {
     public void setOrientationBis(int w, int h, boolean resizable, String hint) {
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         // SDL sets the window style around window creation; hide the system bars after it.
-        handler.postDelayed(() -> SDLActivity.setWindowStyle(true), 300);
+        handler.postDelayed(this::hideSystemBars, 300);
     }
+
+    /**
+     * Full screen through WindowInsetsController: on Android 15 the status bar came back over the
+     * top of the picture with only the old SYSTEM_UI flags. A swipe shows the bars briefly.
+     */
+    private void hideSystemBars() {
+        if (mBrokenLibraries) {
+            return;
+        }
+        SDLActivity.setWindowStyle(true);
+        Window window = getWindow();
+        window.setDecorFitsSystemWindows(false);
+        WindowInsetsController controller = window.getInsetsController();
+        if (controller != null) {
+            controller.setSystemBarsBehavior(
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            controller.hide(WindowInsets.Type.systemBars());
+        }
+    }
+
+    private void watchSystemBars() {
+        View decor = getWindow().getDecorView();
+        decor.setOnApplyWindowInsetsListener((view, insets) -> {
+            // Something (SDL's window style, a system dialog) brought the bars back: hide again.
+            if (insets.isVisible(WindowInsets.Type.statusBars())
+                    || insets.isVisible(WindowInsets.Type.navigationBars())) {
+                handler.removeCallbacks(hideBarsAgain);
+                handler.postDelayed(hideBarsAgain, 2000);
+            }
+            return view.onApplyWindowInsets(insets);
+        });
+    }
+
+    private final Runnable hideBarsAgain = this::hideSystemBars;
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
@@ -191,7 +270,7 @@ public class RuntimeActivity extends SDLActivity {
             return;
         }
         if (hasFocus) {
-            SDLActivity.setWindowStyle(true);
+            hideSystemBars();
         } else if (padView != null) {
             // A finger held while the window loses focus never sends its UP.
             padView.releaseAll();
