@@ -191,10 +191,25 @@ public class RuntimeActivity extends SDLActivity {
         fpsParams.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
         fpsParams.addRule(RelativeLayout.CENTER_HORIZONTAL);
         mLayout.addView(fpsView, fpsParams);
-        handler.postDelayed(fpsTick, 1000);
+        if (hasEnvironment(getIntent().getStringArrayExtra(EXTRA_ENVIRONMENT), "SILVER_HORN_HIDE_FPS=1")) {
+            fpsView.setVisibility(View.GONE);
+        } else {
+            handler.postDelayed(fpsTick, 1000);
+        }
 
         nativeAttachRuntimeUi();
         uiAttached = true;
+    }
+
+    private static boolean hasEnvironment(String[] entries, String wanted) {
+        if (entries != null) {
+            for (String entry : entries) {
+                if (entry.replace(" ", "").equals(wanted)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static void applyEnvironment(String[] entries) {
@@ -365,12 +380,25 @@ public class RuntimeActivity extends SDLActivity {
         });
     }
 
-    /** android_ui.cpp:135-160. There are no touch controls in this host: a gamepad is needed. */
+    /**
+     * android_ui.cpp:135-160. The on-screen pad shows only while no physical controller is
+     * connected (the runtime ignores it then anyway); it comes back when the controller goes.
+     */
     public void onNativeControllerState(boolean connected, boolean notify) {
-        if (!connected && notify) {
-            runOnUiThread(() -> Toast.makeText(this,
-                    "No gamepad connected. Connect one to play.", Toast.LENGTH_LONG).show());
-        }
+        runOnUiThread(() -> {
+            if (padView == null) {
+                return;
+            }
+            boolean wasVisible = padView.getVisibility() == View.VISIBLE;
+            if (connected && wasVisible) {
+                nativeResetVirtualController();
+            }
+            padView.setVisibility(connected ? View.GONE : View.VISIBLE);
+            if (notify && connected == wasVisible) {
+                Toast.makeText(this, connected ? "Controller connected: touch controls hidden"
+                        : "Controller disconnected: touch controls shown", Toast.LENGTH_SHORT).show();
+            }
+        });
     }
 
     /**

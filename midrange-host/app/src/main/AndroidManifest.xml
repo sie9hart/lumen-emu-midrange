@@ -26,14 +26,22 @@
         tools:targetApi="33">
 
         <activity
-            android:name="it.gssoft.lumenemu.spike.HostLauncherActivity"
+            android:name="it.gssoft.lumenemu.spike.LibraryActivity"
             android:exported="true"
-            android:theme="@android:style/Theme.Material">
+            android:screenOrientation="sensorLandscape"
+            android:theme="@android:style/Theme.Material.NoActionBar">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Advanced launcher (any folder, raw environment); exported for the debug adb autostart. -->
+        <activity
+            android:name="it.gssoft.lumenemu.spike.HostLauncherActivity"
+            android:exported="true"
+            android:label="Advanced"
+            android:theme="@android:style/Theme.Material" />
 
         <!-- One PS4 session per process: the runtime refuses a second launch in the same
              process and ends it with _Exit on failure (source/gen4/src/lumen/session.cpp:207,

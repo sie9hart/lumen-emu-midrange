@@ -216,45 +216,13 @@ public final class HostLauncherActivity extends Activity {
     }
 
     private void launch() {
-        if (!Environment.isExternalStorageManager()) {
-            statusView.setText("Grant all-files access first.");
-            return;
-        }
-        File root;
-        try {
-            root = new File(folderField.getText().toString().trim()).getCanonicalFile();
-        } catch (IOException error) {
-            statusView.setText("Invalid folder: " + error.getMessage());
-            return;
-        }
-        // The same checks the runtime makes before it starts (source/gen4/src/lumen/admission.cpp:230-263).
-        File sys = new File(root, "sce_sys");
-        if (!new File(root, "eboot.bin").isFile() || !new File(sys, "param.sfo").isFile()) {
-            statusView.setText("Missing eboot.bin or sce_sys/param.sfo in " + root);
-            return;
-        }
-        if (new File(sys, "param.json").exists()) {
-            statusView.setText("This folder holds PS5 content; this host runs PS4 content only.");
-            return;
-        }
-        File modules = new File(root, "sce_module");
-        boolean hasKnownModules = new File(modules, "libc.prx").isFile()
-                || new File(modules, "libSceFios2.prx").isFile();
-        String policy = !ebootOnlyBox.isChecked() && hasKnownModules ? "known-system" : "eboot-only";
-
-        File data = new File(getFilesDir(), "ps4-data");
-        if (!data.isDirectory() && !data.mkdirs()) {
-            statusView.setText("Cannot create " + data);
-            return;
-        }
-
+        File root = new File(folderField.getText().toString().trim());
         List<String> environment = new ArrayList<>();
         for (String line : environmentField.getText().toString().split("\n")) {
             if (!line.trim().isEmpty()) {
                 environment.add(line.trim());
             }
         }
-
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putString(KEY_FOLDER, root.getPath())
                 .putBoolean(KEY_EBOOT_ONLY, ebootOnlyBox.isChecked())
@@ -262,18 +230,21 @@ public final class HostLauncherActivity extends Activity {
                 .putBoolean(KEY_DIAGNOSTICS, diagnosticsBox.isChecked())
                 .putString(KEY_ENVIRONMENT, environmentField.getText().toString())
                 .apply();
-        //noinspection ResultOfMethodCallIgnored
-        new File(getFilesDir(), RuntimeActivity.FAILURE_FILE).delete();
+        String error = GameLauncher.launch(this, root, ebootOnlyBox.isChecked(),
+                fullHdBox.isChecked(), diagnosticsBox.isChecked(), environment);
+        statusView.setText(error != null ? error
+                : "Starting " + root + " (" + GameLauncher.policyName(root, ebootOnlyBox.isChecked()) + ")");
+    }
 
-        Intent intent = new Intent(this, RuntimeActivity.class)
-                .putExtra(RuntimeActivity.EXTRA_ROOT, root.getPath())
-                .putExtra(RuntimeActivity.EXTRA_DATA, data.getPath())
-                .putExtra(RuntimeActivity.EXTRA_WIDTH, fullHdBox.isChecked() ? 1920 : 1280)
-                .putExtra(RuntimeActivity.EXTRA_HEIGHT, fullHdBox.isChecked() ? 1080 : 720)
-                .putExtra(RuntimeActivity.EXTRA_DIAGNOSTICS, diagnosticsBox.isChecked())
-                .putExtra(RuntimeActivity.EXTRA_MODULE_POLICY, policy)
-                .putExtra(RuntimeActivity.EXTRA_ENVIRONMENT, environment.toArray(new String[0]));
-        statusView.setText("Starting " + root + " (" + policy + ")");
-        startActivity(intent);
+    /** The advanced screen's extra environment, also applied to games started from the library. */
+    static List<String> savedEnvironment(android.content.Context context) {
+        List<String> environment = new ArrayList<>();
+        String text = context.getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_ENVIRONMENT, "");
+        for (String line : text.split("\n")) {
+            if (!line.trim().isEmpty()) {
+                environment.add(line.trim());
+            }
+        }
+        return environment;
     }
 }
