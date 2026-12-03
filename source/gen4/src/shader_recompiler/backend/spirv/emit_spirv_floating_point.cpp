@@ -105,6 +105,14 @@ Id EmitFPDiv64(EmitContext& ctx, IR::Inst* inst, Id a, Id b) {
     return Decorate(ctx, inst, ctx.OpFDiv(ctx.F64[1], a, b));
 }
 
+Id EmitFPQuadDerivX32(EmitContext& ctx, Id value, Id scale) {
+    return ctx.OpFMul(ctx.F32[1], ctx.OpDPdx(ctx.F32[1], value), scale);
+}
+
+Id EmitFPQuadDerivY32(EmitContext& ctx, Id value, Id scale) {
+    return ctx.OpFMul(ctx.F32[1], ctx.OpDPdy(ctx.F32[1], value), scale);
+}
+
 Id EmitFPNeg32(EmitContext& ctx, Id value) {
     return ctx.OpFNegate(ctx.F32[1], value);
 }

@@ -252,6 +252,8 @@ Id EmitFPMul64(EmitContext& ctx, IR::Inst* inst, Id a, Id b);
 Id EmitFPDiv32(EmitContext& ctx, IR::Inst* inst, Id a, Id b);
 Id EmitFPDiv64(EmitContext& ctx, IR::Inst* inst, Id a, Id b);
 Id EmitFPNeg32(EmitContext& ctx, Id value);
+Id EmitFPQuadDerivX32(EmitContext& ctx, Id value, Id scale);
+Id EmitFPQuadDerivY32(EmitContext& ctx, Id value, Id scale);
 Id EmitFPNeg64(EmitContext& ctx, Id value);
 Id EmitFPSin(EmitContext& ctx, Id value);
 Id EmitFPCos(EmitContext& ctx, Id value);
