@@ -278,7 +278,12 @@ void Translator::DS_SWIZZLE_B32(const GcnInst& inst) {
     const u8 offset1 = inst.control.ds.offset1;
     const IR::U32 src{GetSrc(inst.src[0])};
     const IR::U32 lane_id = ir.LaneId();
-    if (offset1 & 0x80) {
+    if ((offset1 & 0x80) && (offset0 == 0x00 || offset0 == 0x55 || offset0 == 0xAA ||
+                             offset0 == 0xFF)) {
+        // Every lane of the quad reads the same lane (the ddx/ddy idiom): one constant-index
+        // quad broadcast instead of four broadcasts and a lane select.
+        SetDst(inst.dst[0], ir.QuadShuffle(src, ir.Imm32(offset0 & 0b11)));
+    } else if (offset1 & 0x80) {
         const IR::U32 id_in_group = ir.BitwiseAnd(lane_id, ir.Imm32(0b11));
         const IR::U32 base = ir.ShiftLeftLogical(id_in_group, ir.Imm32(1));
         const IR::U32 index = ir.BitFieldExtract(ir.Imm32(offset0), base, ir.Imm32(2));

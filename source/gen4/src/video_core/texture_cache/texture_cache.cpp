@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
 #include <xxhash.h>
 #include <vk_mem_alloc.h>
 #include "video_core/image_cpu_readback.h"
@@ -1003,8 +1004,18 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
     LogViewDimensionMismatch(desc, image);
     if (desc.type == BindingType::Storage) {
-        // Storage access addresses texels by guest coordinates.
-        image.SetBackingScaled(false);
+        // Storage access addresses texels by guest coordinates. LUMEN_SCALED_STORAGE=1 keeps a
+        // render-scaled image scaled instead: guest coordinates past the scaled extent fall
+        // outside the image (writes dropped, reads zero), and same-coordinate work such as
+        // copies and per-pixel effects stays correct at the lower resolution. It saves a
+        // full-image blit up and down around each compute pass on the image.
+        static const bool scaled_storage = [] {
+            const char* value = std::getenv("LUMEN_SCALED_STORAGE");
+            return value != nullptr && value[0] == '1';
+        }();
+        if (!scaled_storage) {
+            image.SetBackingScaled(false);
+        }
         image.flags |= ImageFlagBits::GpuModified;
         if (readback_linear_images && !image.info.props.is_tiled && image.info.guest_address != 0) {
             download_images.emplace(image_id);

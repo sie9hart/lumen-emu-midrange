@@ -365,11 +365,32 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout dst_layout, vk::AccessFlags2 
 void Image::Transit(vk::ImageLayout dst_layout, vk::AccessFlags2 dst_mask,
                     std::optional<SubresourceRange> range, vk::CommandBuffer cmdbuf /*= {}*/) {
     // Adjust pipeline stage
-    const vk::PipelineStageFlags2 dst_pl_stage =
+    vk::PipelineStageFlags2 dst_pl_stage =
         (dst_mask == vk::AccessFlagBits2::eTransferRead ||
          dst_mask == vk::AccessFlagBits2::eTransferWrite)
             ? vk::PipelineStageFlagBits2::eTransfer
             : vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
+    // LUMEN_NARROW_BARRIERS=1: wait only in the stages that touch the image, so on tile GPUs
+    // the next pass's vertex and binning work can overlap the previous pass's fragment work.
+    // Sampled images wait in the fragment and compute stages (vertex-stage texture reads would
+    // need the wide barrier).
+    static const bool narrow = [] {
+        const char* value = std::getenv("LUMEN_NARROW_BARRIERS");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (narrow && dst_pl_stage != vk::PipelineStageFlagBits2::eTransfer) {
+        using A = vk::AccessFlagBits2;
+        using S = vk::PipelineStageFlagBits2;
+        const vk::AccessFlags2 color = A::eColorAttachmentRead | A::eColorAttachmentWrite;
+        const vk::AccessFlags2 depth = A::eDepthStencilAttachmentRead | A::eDepthStencilAttachmentWrite;
+        if (dst_mask && (dst_mask & ~color) == vk::AccessFlags2{}) {
+            dst_pl_stage = S::eColorAttachmentOutput;
+        } else if (dst_mask && (dst_mask & ~depth) == vk::AccessFlags2{}) {
+            dst_pl_stage = S::eEarlyFragmentTests | S::eLateFragmentTests;
+        } else if (dst_mask == A::eShaderRead) {
+            dst_pl_stage = S::eFragmentShader | S::eComputeShader;
+        }
+    }
 
     const auto barriers = GetBarriers(dst_layout, dst_mask, dst_pl_stage, range);
     if (barriers.empty()) {

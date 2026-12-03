@@ -29,6 +29,7 @@
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/image_cpu_readback.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_gpu_timing.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
 
 #include <algorithm>
@@ -36,6 +37,9 @@
 #include <atomic>
 #include <bit>
 #include <mutex>
+#include <string>
+#include <cstdio>
+#include <cstdlib>
 
 #include <vk_mem_alloc.h>
 #include "video_core/texture_cache/image_view.h"
@@ -368,6 +372,94 @@ VideoCore::Buffer& Rasterizer::GetAutomaticQuadIndexBuffer(u32 index_count) {
     return *automatic_quad_indices;
 }
 
+namespace {
+// LUMEN_SKIP_DRAWS: a measurement switch that drops matching draws (passes and transitions
+// still happen) to find which part of a frame costs the GPU time. '+'-separated tokens:
+//   WxH (pass size), noattach (no colour or depth), depthonly (depth, no colour),
+//   count>N (more than N vertices), inst>N (more than N instances), indirect, all.
+bool SkipDrawForMeasurement(const RenderState& state, u32 count, u32 instances, bool indirect,
+                            const GraphicsPipeline* pipeline) {
+    // fs:<hash>: the pixel shader's pgm_hash, as LUMEN_GPU_TIMING tags it "fs:<hash>@WxH".
+    char fs_name[24] = "none";
+    if (const auto* fs = pipeline->GetStages()[u32(Shader::LogicalStage::Fragment)]; fs) {
+        std::snprintf(fs_name, sizeof(fs_name), "%016llx",
+                      static_cast<unsigned long long>(fs->pgm_hash));
+    }
+    if (GpuTiming::Enabled()) {
+        char tag[64];
+        std::snprintf(tag, sizeof(tag), "%s@%ux%u", fs_name, u32(state.width), u32(state.height));
+        GpuTiming::NoteTag("fs", tag);
+    }
+    static const std::string spec = [] {
+        const char* value = std::getenv("LUMEN_SKIP_DRAWS");
+        return std::string(value != nullptr ? value : "");
+    }();
+    if (spec.empty()) {
+        return false;
+    }
+    const bool has_depth = bool(state.depth_stencil_attachment.image_view);
+    const bool has_color = state.num_color_attachments > 0 &&
+                           bool(state.color_attachments[0].image_view);
+    char size[32];
+    std::snprintf(size, sizeof(size), "%ux%u", u32(state.width), u32(state.height));
+    size_t start = 0;
+    while (start <= spec.size()) {
+        size_t end = spec.find('+', start);
+        if (end == std::string::npos) {
+            end = spec.size();
+        }
+        const std::string token = spec.substr(start, end - start);
+        start = end + 1;
+        if (token.empty()) {
+            continue;
+        }
+        if (token == "all" || token == size || (token == "indirect" && indirect) ||
+            (token == "noattach" && !has_color && !has_depth) ||
+            (token == "depthonly" && !has_color && has_depth)) {
+            return true;
+        }
+        if (token.rfind("fs:", 0) == 0 && token.compare(3, std::string::npos, fs_name) == 0) {
+            return true;
+        }
+        if (token.rfind("count>", 0) == 0 && !indirect &&
+            count > std::strtoul(token.c_str() + 6, nullptr, 10)) {
+            return true;
+        }
+        if (token.rfind("inst>", 0) == 0 && !indirect &&
+            instances > std::strtoul(token.c_str() + 5, nullptr, 10)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Measurement only. LUMEN_SKIP_COMPUTE=1 drops every compute dispatch; LUMEN_SKIP_COMPUTE=
+/// <hash>+<hash> drops the dispatches of those shaders (hex pgm_hash, as LUMEN_GPU_TIMING
+/// tags them "cs:<hash>:<groups>x<threads>").
+bool SkipDispatchForMeasurement(u64 hash, u32 x, u32 y, u32 z, u32 tx, u32 ty, u32 tz,
+                                bool indirect) {
+    static const std::string spec = [] {
+        const char* value = std::getenv("LUMEN_SKIP_COMPUTE");
+        return std::string(value != nullptr ? value : "");
+    }();
+    char name[32];
+    std::snprintf(name, sizeof(name), "%016llx", static_cast<unsigned long long>(hash));
+    if (GpuTiming::Enabled()) {
+        char tag[96];
+        if (indirect) {
+            std::snprintf(tag, sizeof(tag), "%s:indirect", name);
+        } else {
+            std::snprintf(tag, sizeof(tag), "%s:%ux%ux%u*%ux%ux%u", name, x, y, z, tx, ty, tz);
+        }
+        GpuTiming::NoteTag("cs", tag);
+    }
+    if (spec.empty()) {
+        return false;
+    }
+    return spec == "1" || spec.find(name) != std::string::npos;
+}
+} // namespace
+
 void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     RENDERER_TRACE;
     FrameLedger::BeginCommand();
@@ -503,7 +595,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
 
-    if (expanded_index_buffer || is_indexed) {
+    ++scheduler.trace_pass_draws;
+    if (SkipDrawForMeasurement(state, draw_count, regs.num_instances.NumInstances(), false, pipeline)) {
+        // measurement only: leave the draw out
+    } else if (expanded_index_buffer || is_indexed) {
         cmdbuf.drawIndexed(draw_count, regs.num_instances.NumInstances(), 0,
                            s32(vertex_offset), instance_offset);
     } else {
@@ -617,7 +712,10 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         });
     }
 
-    if (is_indexed) {
+    ++scheduler.trace_pass_draws;
+    if (SkipDrawForMeasurement(state, 0, 0, true, pipeline)) {
+        // measurement only: leave the draw out
+    } else if (is_indexed) {
         ASSERT(sizeof(VkDrawIndexedIndirectCommand) == stride);
 
         if (use_count_buffer) {
@@ -686,7 +784,12 @@ void Rasterizer::DispatchDirect() {
 
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
-    cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+    if (!SkipDispatchForMeasurement(cs.pgm_hash, cs_program.dim_x, cs_program.dim_y,
+                                    cs_program.dim_z, cs_program.num_thread_x.full,
+                                    cs_program.num_thread_y.full, cs_program.num_thread_z.full,
+                                    false)) {
+        cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+    }
     if (FrameLedger::Active()) {
         FrameLedger::Command record{.kind = FrameLedger::CommandKind::Dispatch};
         record.tick = scheduler.CurrentTick();
@@ -761,7 +864,10 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
 
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
-    cmdbuf.dispatchIndirect(buffer->Handle(), base);
+    if (!SkipDispatchForMeasurement(pipeline->GetStage(Shader::LogicalStage::Compute).pgm_hash,
+                                    0, 0, 0, 0, 0, 0, true)) {
+        cmdbuf.dispatchIndirect(buffer->Handle(), base);
+    }
     if (FrameLedger::Active()) {
         FrameLedger::Command record{.kind = FrameLedger::CommandKind::DispatchIndirect};
         record.tick = scheduler.CurrentTick();
@@ -1880,6 +1986,15 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         if (!any_color && right > 0 && bottom > 0) {
             state.width = std::min<u32>(state.width, right);
             state.height = std::min<u32>(state.height, bottom);
+            // Experiment (LUMEN_NO_ATTACHMENT_AREA=N): cap these passes at NxN to measure them.
+            static const u32 cap_area = [] {
+                const char* value = std::getenv("LUMEN_NO_ATTACHMENT_AREA");
+                return value != nullptr ? u32(std::strtoul(value, nullptr, 10)) : 0u;
+            }();
+            if (cap_area != 0) {
+                state.width = std::min<u32>(state.width, cap_area);
+                state.height = std::min<u32>(state.height, cap_area);
+            }
         }
     }
 

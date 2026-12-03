@@ -686,6 +686,80 @@ void PatchPhiNodes(const IR::Program& program, EmitContext& ctx) {
         return std::make_pair(arg, parent);
     });
 }
+
+/// LUMEN_RELAXED_PRECISION: decorates float arithmetic RelaxedPrecision so tile GPUs (PowerVR,
+/// Mali) may run it at half precision, about twice the ALU rate. 1 = fragment shaders,
+/// 2 = fragment and compute. Loads, image ops and integer work keep full precision.
+int RelaxedPrecisionLevel() {
+    static const int level = [] {
+        const char* value = std::getenv("LUMEN_RELAXED_PRECISION");
+        return value != nullptr ? std::atoi(value) : 0;
+    }();
+    return level;
+}
+
+void DecorateRelaxedPrecision(std::vector<u32>& spv) {
+    constexpr u32 OpTypeFloat = 22, OpTypeVector = 23, OpDecorate = 71;
+    constexpr u32 DecorationRelaxedPrecision = 0;
+    std::vector<bool> float_type;
+    const auto mark = [&](u32 id, std::vector<bool>& set) {
+        if (id >= set.size()) {
+            set.resize(id + 1, false);
+        }
+        set[id] = true;
+    };
+    const auto is = [](const std::vector<bool>& set, u32 id) { return id < set.size() && set[id]; };
+    const auto relaxed_op = [](u32 op) {
+        switch (op) {
+        case 127: // OpFNegate
+        case 129: // OpFAdd
+        case 131: // OpFSub
+        case 133: // OpFMul
+        case 136: // OpFDiv
+        case 141: // OpFMod
+        case 142: // OpVectorTimesScalar
+        case 148: // OpDot
+        case 12:  // OpExtInst (GLSL.std.450 float functions)
+            return true;
+        default:
+            return false;
+        }
+    };
+    if (spv.size() < 5) {
+        return;
+    }
+    std::vector<u32> targets;
+    size_t insert_at = 0;
+    for (size_t i = 5; i < spv.size();) {
+        const u32 count = spv[i] >> 16;
+        const u32 op = spv[i] & 0xFFFF;
+        if (count == 0 || i + count > spv.size()) {
+            return; // malformed: leave the module alone
+        }
+        if (insert_at == 0 && op >= 19 && op <= 39) {
+            insert_at = i; // first type declaration: annotations go before it
+        }
+        if (op == OpTypeFloat && count >= 3 && spv[i + 2] == 32) {
+            mark(spv[i + 1], float_type);
+        } else if (op == OpTypeVector && count >= 4 && is(float_type, spv[i + 2])) {
+            mark(spv[i + 1], float_type);
+        } else if (relaxed_op(op) && count >= 3 && is(float_type, spv[i + 1])) {
+            targets.push_back(spv[i + 2]);
+        }
+        i += count;
+    }
+    if (insert_at == 0 || targets.empty()) {
+        return;
+    }
+    std::vector<u32> decorations;
+    decorations.reserve(targets.size() * 3);
+    for (const u32 id : targets) {
+        decorations.push_back((3u << 16) | OpDecorate);
+        decorations.push_back(id);
+        decorations.push_back(DecorationRelaxedPrecision);
+    }
+    spv.insert(spv.begin() + insert_at, decorations.begin(), decorations.end());
+}
 } // Anonymous namespace
 
 std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info,
@@ -711,6 +785,11 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
     PatchPhiNodes(program, ctx);
     binding.user_data += program.info.ud_mask.NumRegs();
     auto spv = ctx.Assemble();
+    if (const int relaxed = RelaxedPrecisionLevel();
+        relaxed > 0 && (program.info.stage == Stage::Fragment ||
+                        (relaxed >= 2 && program.info.stage == Stage::Compute))) {
+        DecorateRelaxedPrecision(spv);
+    }
     if (ShouldSplitFmaNoContraction(program.info.pgm_hash, program.info.stage)) {
         const auto scan = ScanSpirvFmaOps(spv);
         const bool survived = SplitFmaSurvivedBackend(scan) && scan.contraction_off > 0 &&

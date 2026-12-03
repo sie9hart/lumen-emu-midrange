@@ -10,6 +10,11 @@
 #include "video_core/renderer_vulkan/vk_baked_state.h"
 #include "video_core/renderer_vulkan/vk_gpu_timing.h"
 #include <cstdio>
+#include <chrono>
+#include <cstring>
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 #include <cstdlib>
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
@@ -64,6 +69,28 @@ Scheduler::~Scheduler() {
     std::free(profiler_scope);
 #endif
 }
+
+namespace {
+// LUMEN_TRACE_PASSES=S: after S seconds, log the next 400 passes (one frame or more) to logcat
+// tag LumenPass: size, colour formats and load ops, depth, draws, and the site that ended it.
+bool TracePassesNow() {
+    static const long start_after = [] {
+        const char* value = std::getenv("LUMEN_TRACE_PASSES");
+        return value != nullptr ? std::strtol(value, nullptr, 10) : -1L;
+    }();
+    if (start_after < 0) {
+        return false;
+    }
+    static const auto started = std::chrono::steady_clock::now();
+    static int logged = 0;
+    if (logged >= 400 ||
+        std::chrono::steady_clock::now() - started < std::chrono::seconds(start_after)) {
+        return false;
+    }
+    ++logged;
+    return true;
+}
+} // namespace
 
 void Scheduler::BeginRendering(const RenderState& new_state) {
     if (is_rendering && render_state == new_state) {
@@ -223,6 +250,35 @@ void Scheduler::EndRendering(std::source_location caller) {
         return;
     }
     is_rendering = false;
+    if (TracePassesNow()) {
+        char line[512];
+        int n = std::snprintf(line, sizeof(line), "%ux%u draws=%u end=%s:%u |", render_state.width,
+                              render_state.height, trace_pass_draws,
+                              std::strrchr(caller.file_name(), '/') ? std::strrchr(caller.file_name(), '/') + 1
+                                                                   : caller.file_name(),
+                              caller.line());
+        for (u32 i = 0; i < render_state.num_color_attachments && n > 0 && n < 480; ++i) {
+            const auto& cb = render_state.color_attachments[i];
+            if (cb.image_view) {
+                n += std::snprintf(line + n, sizeof(line) - n, " c%u:f%d:%s:%llx", i, int(cb.format),
+                                   cb.is_clear ? "clr" : "load",
+                                   static_cast<unsigned long long>(
+                                       reinterpret_cast<uintptr_t>(static_cast<VkImageView>(cb.image_view))) & 0xffffff);
+            }
+        }
+        const auto& db = render_state.depth_stencil_attachment;
+        if (db.image_view && n > 0 && n < 480) {
+            std::snprintf(line + n, sizeof(line) - n, " d:f%d:%s:%s:%llx", int(db.format),
+                          db.depth_clear ? "clr" : "load",
+                          render_state.depth_store == vk::AttachmentStoreOp::eStore ? "store" : "nostore",
+                          static_cast<unsigned long long>(
+                              reinterpret_cast<uintptr_t>(static_cast<VkImageView>(db.image_view))) & 0xffffff);
+        }
+#ifdef __ANDROID__
+        __android_log_write(ANDROID_LOG_INFO, "LumenPass", line);
+#endif
+    }
+    trace_pass_draws = 0;
     if (GpuTiming::Enabled()) {
         GpuTiming::NoteEnd(caller.file_name(), caller.line());
         timing_last_ended = render_state.num_color_attachments > 0

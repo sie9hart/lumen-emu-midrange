@@ -501,6 +501,10 @@ private:
     u32 timing_current{};
     double timing_period_ns{};
     vk::ImageView timing_last_ended{}; // colour target of the last pass that ended
+public:
+    /// LUMEN_TRACE_PASSES: draws recorded in the current pass (the rasterizer counts them).
+    u32 trace_pass_draws = 0;
+private:
     // Without timestamps (PowerVR graphics queue): a thread waits for each submit to complete
     // and counts busy time as completion minus max(submit time, previous completion).
     void CompletionWatcher(std::stop_token stoken);
