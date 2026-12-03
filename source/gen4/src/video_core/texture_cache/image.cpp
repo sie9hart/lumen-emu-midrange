@@ -1,6 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#include <dlfcn.h>
+#endif
+#include <cstdlib>
+#include <mutex>
+#include <unordered_set>
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -402,6 +409,7 @@ void Image::Transit(vk::ImageLayout dst_layout, vk::AccessFlags2 dst_mask,
 
 void Image::Upload(std::span<const vk::BufferImageCopy> upload_copies, vk::Buffer buffer,
                    u64 offset) {
+    Vulkan::GpuTiming::NoteTag("work", "image_upload");
     SetBackingScaled(false);
     SetBackingSamples(info.num_samples, false);
     scheduler->EndRendering();
@@ -1065,7 +1073,15 @@ u32 Image::RenderScaleHeight() {
 
 bool Image::CanRenderScaled() const {
     const u32 cap = RenderScaleHeight();
-    return cap != 0 && backing && info.size.height > cap && info.size.width > 0 &&
+    // LUMEN_SCALE_RETURN_LIMIT=N stops scaling an image after N returns to native (off by
+    // default: in CUSA07399 the native passes cost more than the blits they saved).
+    static const u32 return_limit = [] {
+        const char* value = std::getenv("LUMEN_SCALE_RETURN_LIMIT");
+        return value != nullptr ? u32(std::strtoul(value, nullptr, 10)) : 0u;
+    }();
+    return cap != 0 && backing && (return_limit == 0 || scale_returns < return_limit) &&
+           info.size.height > cap &&
+           info.size.width > 0 &&
            info.size.depth == 1 && info.type == AmdGpu::ImageType::Color2D &&
            !info.props.is_volume && !info.props.is_block && info.resources.levels == 1 &&
            info.resources.layers == 1 && info.num_samples == 1 && backing->num_samples == 1;
@@ -1074,6 +1090,37 @@ bool Image::CanRenderScaled() const {
 void Image::SetBackingScaled(bool scaled) {
     if (!backing || IsScaled() == scaled || (scaled && !CanRenderScaled())) {
         return;
+    }
+#ifdef __ANDROID__
+    {
+        // LUMEN_TRACE_SCALE=1: name the caller (library offset, for addr2line) of each kind of
+        // backing switch, once per caller and direction.
+        static const bool trace = [] {
+            const char* value = std::getenv("LUMEN_TRACE_SCALE");
+            return value != nullptr && value[0] == '1';
+        }();
+        if (trace) {
+            static std::mutex mutex;
+            static std::unordered_set<uintptr_t> seen;
+            void* caller = __builtin_return_address(0);
+            Dl_info dl{};
+            uintptr_t offset = reinterpret_cast<uintptr_t>(caller);
+            if (dladdr(caller, &dl) && dl.dli_fbase) {
+                offset -= reinterpret_cast<uintptr_t>(dl.dli_fbase);
+            }
+            std::scoped_lock lock{mutex};
+            if (seen.insert(offset * 2 + (scaled ? 1 : 0)).second) {
+                __android_log_print(ANDROID_LOG_WARN, "LumenScale", "%s %ux%u fmt=%d caller=0x%zx",
+                                    scaled ? "down" : "up", info.size.width, info.size.height,
+                                    int(info.pixel_format), size_t(offset));
+            }
+        }
+    }
+#endif
+    if (!scaled && ++scale_returns == 3 && std::getenv("LUMEN_SCALE_RETURN_LIMIT") != nullptr) {
+        LOG_WARNING(Render_Vulkan, "Render scale: {:#x} {}x{} keeps returning to native size, "
+                    "drawing it native from now on", info.guest_address, info.size.width,
+                    info.size.height);
     }
     vk::Extent3D extent{info.size.width, info.size.height, 1};
     if (scaled) {

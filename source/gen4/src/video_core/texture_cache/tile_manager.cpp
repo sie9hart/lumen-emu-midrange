@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/renderer_vulkan/vk_gpu_timing.h"
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/scope_exit.h"
@@ -625,6 +626,7 @@ void TileManager::DispatchTiling(const ImageInfo& info, vk::Buffer tiled_buffer,
                                 vk::DeviceAddress tiled_address, vk::Buffer linear_buffer,
                                 vk::DeviceAddress linear_address, bool is_tiler,
                                 u32 linear_offset, u32 linear_size) {
+    Vulkan::GpuTiming::NoteTag("work", "tiling");
     scheduler.EndRendering();
     const bool physical = info.guest_size > limits.max_storage_buffer_range;
     ASSERT_MSG(!physical || physical_buffers_supported,

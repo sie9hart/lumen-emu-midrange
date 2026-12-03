@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "video_core/amdgpu/msaa_override.h"
+
 #include "common/assert.h"
 #include "common/types.h"
 #include "video_core/amdgpu/tiling.h"
@@ -276,7 +278,7 @@ struct DepthBuffer {
     }
 
     u32 NumSamples() const {
-        return 1u << z_info.num_samples; // spec doesn't say it is a log2
+        return ForceSingleSample() ? 1u : 1u << z_info.num_samples; // spec doesn't say it is a log2
     }
 
     u32 NumBits() const {

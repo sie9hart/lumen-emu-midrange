@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
+#include <unordered_set>
 #include "common/debug.h"
 #include "common/scope_exit.h"
 #include "video_core/renderer_vulkan/bounded_draw_diagnostics.h"
@@ -1655,6 +1659,27 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
             }
             if (multisampled || !candidate.CanRenderScaled()) {
                 scaled = false;
+#ifdef __ANDROID__
+                // LUMEN_TRACE_SCALE=1: say once per image why a tall target stays native.
+                static const bool trace_scale = [] {
+                    const char* value = std::getenv("LUMEN_TRACE_SCALE");
+                    return value != nullptr && value[0] == '1';
+                }();
+                static std::unordered_set<u64> traced;
+                const auto& info = candidate.info;
+                if (trace_scale && info.size.height > VideoCore::Image::RenderScaleHeight() &&
+                    traced.insert(u64(info.guest_address) ^ (u64(info.size.width) << 48)).second) {
+                    __android_log_print(
+                        ANDROID_LOG_WARN, "LumenScale",
+                        "native %ux%ux%u type=%d levels=%u layers=%u samples=%u msaa_key=%d "
+                        "volume=%d block=%d backing=%d fmt=%d depth=%d",
+                        info.size.width, info.size.height, info.size.depth, int(info.type),
+                        info.resources.levels, info.resources.layers, info.num_samples,
+                        multisampled ? 1 : 0, info.props.is_volume ? 1 : 0,
+                        info.props.is_block ? 1 : 0, candidate.backing ? 1 : 0,
+                        int(info.pixel_format), id == db_desc.first ? 1 : 0);
+                }
+#endif
             } else {
                 any_scalable = true;
             }

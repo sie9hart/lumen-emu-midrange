@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/renderer_vulkan/vk_gpu_timing.h"
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -196,6 +197,7 @@ vk::Pipeline BcDecoder::GetPipeline(Variant variant, bool is_3d) {
 }
 
 void BcDecoder::Decode(Image& image, vk::Buffer src, std::span<const vk::BufferImageCopy> copies) {
+    Vulkan::GpuTiming::NoteTag("work", "bc_decode");
     using namespace BcFormats;
     const vk::Format format = image.info.pixel_format;
     const u32 block_bytes = BlockBytes(format);
@@ -427,6 +429,7 @@ Buffer& BcDecoder::GetScratch(u64 size) {
 }
 
 void BcDecoder::DecodeFromImage(Image& dst, Image& src) {
+    Vulkan::GpuTiming::NoteTag("work", "bc_from_image");
     const u32 block_bytes = BcFormats::BlockBytes(dst.info.pixel_format);
     if (src.info.num_bits != block_bytes * 8 || src.info.num_samples != 1 ||
         src.info.props.is_depth || src.info.props.is_volume != dst.info.props.is_volume) {

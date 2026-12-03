@@ -163,6 +163,9 @@ struct Image {
     /// that addresses texels by guest size switch back to the native backing first.
     static u32 RenderScaleHeight();
     bool CanRenderScaled() const;
+    /// Times the backing went back to native size after being scaled; an image that keeps doing
+    /// it (uploads, storage writes every frame) stops being scaled, each switch is a full blit.
+    u32 scale_returns = 0;
     bool IsScaled() const {
         return backing && (backing->image.image_ci.extent.width != info.size.width ||
                            backing->image.image_ci.extent.height != info.size.height);
