@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
+#include <string_view>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -173,7 +175,19 @@ void Traverse(EmitContext& ctx, const IR::Program& program) {
             const Id continue_label{node.data.loop.continue_block->Definition<Id>()};
             const Id endloop_label{node.data.loop.merge->Definition<Id>()};
 
-            ctx.OpLoopMerge(endloop_label, continue_label, spv::LoopControlMask::MaskNone);
+            // LUMEN_LOOP_CONTROL=unroll|dontunroll: hint for drivers whose compiler fails on
+            // loops that carry many values (PowerVR libusc crashed on a skinning loop).
+            static const spv::LoopControlMask loop_control = [] {
+                const char* value = std::getenv("LUMEN_LOOP_CONTROL");
+                if (value != nullptr && std::string_view{value} == "unroll") {
+                    return spv::LoopControlMask::Unroll;
+                }
+                if (value != nullptr && std::string_view{value} == "dontunroll") {
+                    return spv::LoopControlMask::DontUnroll;
+                }
+                return spv::LoopControlMask::MaskNone;
+            }();
+            ctx.OpLoopMerge(endloop_label, continue_label, loop_control);
             ctx.OpBranch(body_label);
             break;
         }

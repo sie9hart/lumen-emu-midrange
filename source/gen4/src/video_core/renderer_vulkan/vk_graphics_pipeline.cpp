@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
+#include <cstdlib>
 #include <algorithm>
 #include <cstdlib>
 #include <string_view>
@@ -111,6 +115,27 @@ GraphicsPipeline::GraphicsPipeline(
     if (bake_eds1) {
         for (auto& binding : sdata.vertex_bindings) {
             binding.stride = key.baked.vertex_strides[binding.binding];
+        }
+        // A stride of 0 (one value for every vertex) is valid Vulkan; suspected of crashing the
+        // PowerVR BXM-8-256 driver in vkCreateGraphicsPipelines. A per-instance binding with a real stride reads the same element for every
+        // vertex of instance 0, which is what stride 0 means for the usual single-instance draw.
+        // Opt-in with LUMEN_ZERO_STRIDE_AS_INSTANCE=1: the CUSA07399 crash turned out to be the
+        // driver pipeline cache (LUMEN_DRIVER_PIPELINE_CACHE=0), not the stride.
+        static const bool zero_stride_as_instance = [] {
+            const char* value = std::getenv("LUMEN_ZERO_STRIDE_AS_INSTANCE");
+            return value != nullptr && value[0] == '1';
+        }();
+        if (zero_stride_as_instance) {
+            for (auto& binding : sdata.vertex_bindings) {
+                const bool has_divisor = std::ranges::any_of(sdata.divisors, [&](const auto& d) {
+                    return d.binding == binding.binding;
+                });
+                if (binding.stride != 0 || has_divisor) {
+                    continue;
+                }
+                binding.inputRate = vk::VertexInputRate::eInstance;
+                binding.stride = 16; // the widest vertex format; only element 0 is read
+            }
         }
     }
 
@@ -518,9 +543,40 @@ GraphicsPipeline::GraphicsPipeline(
         .subpass = 0,
     };
 
+#ifdef __ANDROID__
+    // LUMEN_TRACE_PIPELINES=1: name each pipeline straight to logcat (not through the async
+    // logger) before the driver sees it, so a crash inside the driver still names its shaders.
+    static const bool trace_pipelines = [] {
+        const char* value = std::getenv("LUMEN_TRACE_PIPELINES");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (trace_pipelines) {
+        __android_log_print(ANDROID_LOG_WARN, "LumenPipe", "create %s stages=%u rp=%d",
+                            debug_str.c_str(), static_cast<u32>(shader_stages.size()),
+                            render_pass ? 1 : 0);
+        for (const auto& attribute : sdata.vertex_attributes) {
+            __android_log_print(ANDROID_LOG_WARN, "LumenPipe", "  attr loc=%u bind=%u off=%u %s",
+                                attribute.location, attribute.binding, attribute.offset,
+                                vk::to_string(attribute.format).c_str());
+        }
+        for (const auto& binding : sdata.vertex_bindings) {
+            __android_log_print(ANDROID_LOG_WARN, "LumenPipe", "  bind %u stride=%u rate=%u",
+                                binding.binding, binding.stride, u32(binding.inputRate));
+        }
+        __android_log_print(ANDROID_LOG_WARN, "LumenPipe", "  topology=%u divisors=%zu",
+                            u32(topology), sdata.divisors.size());
+    }
+#endif
     auto [pipeline_result, pipe] =
         GuardedCompile([&] {
-            return device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
+            // LUMEN_DRIVER_PIPELINE_CACHE=0: create without the driver's pipeline cache.
+            static const bool use_cache = [] {
+                const char* value = std::getenv("LUMEN_DRIVER_PIPELINE_CACHE");
+                return value == nullptr || value[0] != '0';
+            }();
+            return device.createGraphicsPipelineUnique(use_cache ? pipeline_cache
+                                                                 : vk::PipelineCache{},
+                                                       pipeline_info);
         });
     ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
                vk::to_string(pipeline_result));

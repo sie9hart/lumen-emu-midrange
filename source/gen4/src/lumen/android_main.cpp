@@ -99,7 +99,10 @@ extern "C" __attribute__((visibility("default"))) int LumenAndroidGen4MainV1(int
         const bool diagnostics = std::strcmp(argv[5], "1") == 0;
 #endif
         Vulkan::DrawDiagnostic::Configure(diagnostics);
-        options.shader_dump = diagnostics;
+        // LUMEN_SHADER_DUMP=1 writes guest binaries and SPIR-V to the shader dumps folder in
+        // release builds too (finding a shader that crashes the device's driver).
+        const char* shader_dump = std::getenv("LUMEN_SHADER_DUMP");
+        options.shader_dump = diagnostics || (shader_dump != nullptr && shader_dump[0] == '1');
         if (benchmark) {
             const char* storage = SDL_GetAndroidInternalStoragePath();
             Lumen::Gen4::SucciBenchmark::ValidateLaunch(options, storage ? storage : "");

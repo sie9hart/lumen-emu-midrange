@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <unordered_map>
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "shader_recompiler/ir/passes/ir_passes.h"
 #include "shader_recompiler/ir/passes/resource_pass.h"
 #include "shader_recompiler/ir/program.h"
@@ -404,7 +405,44 @@ IR::Inst* FindSharpSource(IR::Inst* handle) {
     return handle;
 }
 
-void MarkReadConstBufferSharpSources(const SharpReference& sharp) {
+// A descriptor dword can still be a Phi after path-sensitive resolution when the shader really
+// picks between two descriptors at run time (seen in CUSA07399). A binding has one fixed source,
+// so take the first incoming path that reaches a supported producer instead of aborting the
+// process; draws taking the other path may then read the wrong resource.
+static IR::Value FirstSharpSourceThroughPhi(IR::Value value, int depth = 0) {
+    value = value.Resolve();
+    IR::Inst* inst = value.TryInst();
+    if (!inst || inst->GetOpcode() != IR::Opcode::Phi || depth > 8) {
+        return value;
+    }
+    for (size_t i = 0; i < inst->NumArgs(); ++i) {
+        const IR::Value incoming = FirstSharpSourceThroughPhi(inst->Arg(i), depth + 1);
+        IR::Inst* source = incoming.TryInst();
+        if (incoming.IsImmediate() || (source && IsSharpSource(source))) {
+            return incoming;
+        }
+    }
+    return value;
+}
+
+static void FallBackFromUnresolvedPhis(SharpReference& sharp) {
+    static bool warned = false;
+    for (size_t i = 0; i < sharp.num_dwords; i++) {
+        IR::Inst* source = sharp.dwords[i].TryInst();
+        if (!source || source->GetOpcode() != IR::Opcode::Phi) {
+            continue;
+        }
+        sharp.dwords[i] = FirstSharpSourceThroughPhi(sharp.dwords[i]);
+        if (!warned) {
+            warned = true;
+            LOG_WARNING(Render_Recompiler,
+                        "Descriptor chosen at run time between paths; binding the first path");
+        }
+    }
+}
+
+void MarkReadConstBufferSharpSources(SharpReference& sharp) {
+    FallBackFromUnresolvedPhis(sharp);
     // In cases of bindless sharp fetches mark all producer instructions
     // so the extended userdata flattening pass will include them.
     for (size_t i = 0; i < sharp.num_dwords; i++) {

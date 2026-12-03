@@ -1839,6 +1839,25 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         state.num_layers = 1;
     }
 
+    // A pass without attachments (draws kept only for their side effects) would otherwise cover
+    // the device maximum, 16384x16384 on PowerVR: a tiler bins and walks that whole area for
+    // every such pass (CUSA07399 ran two per frame at 3 fps). Draws cannot reach outside the
+    // guest's screen scissor, so use it as the render area.
+    if (state.width == instance.GetMaxFramebufferWidth() &&
+        state.height == instance.GetMaxFramebufferHeight() &&
+        !state.depth_stencil_attachment.image_view) {
+        bool any_color = false;
+        for (u32 i = 0; i < state.num_color_attachments; ++i) {
+            any_color |= static_cast<bool>(state.color_attachments[i].image_view);
+        }
+        const u32 right = static_cast<u16>(regs.screen_scissor.bottom_right_x);
+        const u32 bottom = static_cast<u16>(regs.screen_scissor.bottom_right_y);
+        if (!any_color && right > 0 && bottom > 0) {
+            state.width = std::min<u32>(state.width, right);
+            state.height = std::min<u32>(state.height, bottom);
+        }
+    }
+
     return state;
 }
 

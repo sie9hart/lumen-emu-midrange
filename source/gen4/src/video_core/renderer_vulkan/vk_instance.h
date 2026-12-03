@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <cstdlib>
+
 #include <memory>
 #include <span>
 #include <unordered_map>
@@ -311,8 +313,14 @@ public:
     }
 
     /// Returns true when geometry shaders are supported by the device
+    /// LUMEN_GEOMETRY_SHADERS=0 treats them as unsupported (passthrough or skip): the PowerVR
+    /// BXM-8-256 shader compiler (libusc) crashes on some translated geometry shaders.
     bool IsGeometryStageSupported() const {
-        return features.geometryShader;
+        static const bool disabled = [] {
+            const char* value = std::getenv("LUMEN_GEOMETRY_SHADERS");
+            return value != nullptr && value[0] == '0';
+        }();
+        return features.geometryShader && !disabled;
     }
 
     /// Returns true when tessellation is supported by the device
